@@ -1,0 +1,22 @@
+---
+description: 新增 Cursor 邮箱组账号时同步更新配置、部署模板与线上授权码
+alwaysApply: true
+---
+
+# 邮箱组账号变更
+
+`@eclicktech.com.cn` 部分账号验证码进组长邮箱 `kinch.zhu@eclicktech.com.cn`，按邮件收件人区分账号。
+
+## 每次加账号必须做完
+
+1. 更新 `cursor-account-manager/.env.example` 的 `IMAP_GROUP_MAILBOX_ACCOUNTS`
+2. 更新 `cursor-account-manager/windows-setup.ps1` 里同名强制写入行（这两项不走旧 `.env` 保留）
+3. 更新相关单元测试名单断言
+4. **立刻刷线上库授权码**：`POST http://172.30.91.93:8765/api/accounts/save`，`overwrite=true`，只改 `imap_password` 为组长邮箱授权码；`feishu_email` / `imap_host` / `imap_port` 从现有账号行原样带回；不要触发全量采集
+5. 刷完后核对：名单内账号 `imap_password` 全部等于组长授权码，且无 MISSING
+
+## 注意
+
+- 授权码不要写进仓库、规则文件或提交内容
+- 只改名单里的账号；名单外 `@eclicktech.com.cn` 仍登录自己的邮箱
+- 配置改完后需重新部署，`.env` 才会带上新名单；授权码刷库与部署无关，加名单当天就要刷
