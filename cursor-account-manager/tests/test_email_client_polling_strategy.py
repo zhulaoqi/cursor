@@ -70,7 +70,10 @@ class GroupMailboxTests(unittest.TestCase):
             "cursor102@eclicktech.com.cn,cursor98@eclicktech.com.cn,"
             "cursor182@eclicktech.com.cn,cursor56@eclicktech.com.cn,"
             "cursor57@eclicktech.com.cn,cursor61@eclicktech.com.cn,"
-            "cursor62@eclicktech.com.cn,cursor63@eclicktech.com.cn"
+            "cursor62@eclicktech.com.cn,cursor63@eclicktech.com.cn,"
+            "cursor65@eclicktech.com.cn,cursor66@eclicktech.com.cn,"
+            "cursor67@eclicktech.com.cn,cursor68@eclicktech.com.cn,"
+            "cursor69@eclicktech.com.cn,cursor71@eclicktech.com.cn"
         )
 
     def tearDown(self):
@@ -104,6 +107,14 @@ class GroupMailboxTests(unittest.TestCase):
         )
         self.assertEqual(
             email_client.group_mailbox_for("cursor56@eclicktech.com.cn"),
+            "kinch.zhu@eclicktech.com.cn",
+        )
+        self.assertEqual(
+            email_client.group_mailbox_for("cursor65@eclicktech.com.cn"),
+            "kinch.zhu@eclicktech.com.cn",
+        )
+        self.assertEqual(
+            email_client.group_mailbox_for("cursor71@eclicktech.com.cn"),
             "kinch.zhu@eclicktech.com.cn",
         )
         # 同后缀但不在名单里的账号，继续登录自己的邮箱
