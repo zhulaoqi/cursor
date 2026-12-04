@@ -455,9 +455,17 @@ def scrape_billing_ledger_batch(
     async def _run() -> None:
         from patchright.async_api import async_playwright
 
+        from .browser_login import chromium_launch_kwargs
+
         sem = asyncio.Semaphore(max_parallel)
+        launch_kwargs = chromium_launch_kwargs()
+        log.info(
+            "账期净支出浏览器: "
+            f"{'headless' if launch_kwargs.get('headless') else 'headed'} "
+            f"channel={launch_kwargs.get('channel', 'bundled-chromium')}"
+        )
         async with async_playwright() as pw:
-            browser = await pw.chromium.launch(headless=True)
+            browser = await pw.chromium.launch(**launch_kwargs)
             try:
                 tasks = [
                     asyncio.create_task(_one(acc, browser, sem))

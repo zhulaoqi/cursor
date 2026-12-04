@@ -857,11 +857,11 @@ _STATUS_JS = """
   const findInvoicesCard = () => {
     const headings = [...document.querySelectorAll('p,h1,h2,h3,h4,div,span')]
       .filter(isVisible)
-      .filter(el => /^Invoices$/i.test(ownText(el) || norm(el.textContent || '')));
+      .filter(el => /^(?:Invoices|发票|账单)$/i.test(ownText(el) || norm(el.textContent || '')));
     for (const heading of headings) {
       let node = heading;
       for (let i = 0; i < 8 && node; i += 1, node = node.parentElement) {
-        if (node.querySelector?.('button[aria-haspopup="true"]') && node.querySelector?.('table')) return node;
+        if (node.querySelector?.('button[aria-haspopup]') && node.querySelector?.('table')) return node;
       }
     }
     return null;
@@ -908,11 +908,11 @@ _BILLING_LIST_JS = """
   const findInvoicesCard = () => {
     const headings = [...document.querySelectorAll('p,h1,h2,h3,h4,div,span')]
       .filter(isVisible)
-      .filter(el => /^Invoices$/i.test(ownText(el) || norm(el.textContent || '')));
+      .filter(el => /^(?:Invoices|发票|账单)$/i.test(ownText(el) || norm(el.textContent || '')));
     for (const heading of headings) {
       let node = heading;
       for (let i = 0; i < 8 && node; i += 1, node = node.parentElement) {
-        if (node.querySelector?.('button[aria-haspopup="true"]') && node.querySelector?.('table')) return node;
+        if (node.querySelector?.('button[aria-haspopup]') && node.querySelector?.('table')) return node;
       }
     }
     return null;
@@ -978,11 +978,11 @@ _BILLING_MONTH_REFRESH_STATE_JS = """
   const findInvoicesCard = () => {
     const headings = [...document.querySelectorAll('p,h1,h2,h3,h4,div,span')]
       .filter(isVisible)
-      .filter(el => /^Invoices$/i.test(ownTextOf(el) || norm(el.textContent || '')));
+      .filter(el => /^(?:Invoices|发票|账单)$/i.test(ownTextOf(el) || norm(el.textContent || '')));
     for (const heading of headings) {
       let node = heading;
       for (let i = 0; i < 8 && node; i += 1, node = node.parentElement) {
-        if (node.querySelector?.('button[aria-haspopup="true"]') && node.querySelector?.('table')) {
+        if (node.querySelector?.('button[aria-haspopup]') && node.querySelector?.('table')) {
           return node;
         }
       }
@@ -998,7 +998,7 @@ _BILLING_MONTH_REFRESH_STATE_JS = """
     if (!m) return '';
     return `${m[1]}-${String(Number(m[2])).padStart(2, '0')}`;
   };
-  const triggerSelector = 'button[aria-haspopup="true"],button[aria-expanded],[role="combobox"]';
+  const triggerSelector = 'button[aria-haspopup],button[aria-expanded],[role="combobox"]';
   const triggers = [...card.querySelectorAll(triggerSelector)];
   const trigger = triggers.find(el => matchesTarget(el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('title') || ''));
   if (trigger) {
@@ -1143,11 +1143,11 @@ _BILLING_PAGE_READY_JS = """
   const findInvoicesCard = () => {
     const headings = [...document.querySelectorAll('p,h1,h2,h3,h4,div,span')]
       .filter(isVisible)
-      .filter(el => /^Invoices$/i.test(ownText(el) || norm(el.textContent || '')));
+      .filter(el => /^(?:Invoices|发票|账单)$/i.test(ownText(el) || norm(el.textContent || '')));
     for (const heading of headings) {
       let node = heading;
       for (let i = 0; i < 8 && node; i += 1, node = node.parentElement) {
-        if (node.querySelector?.('button[aria-haspopup="true"]') && node.querySelector?.('table')) {
+        if (node.querySelector?.('button[aria-haspopup]') && node.querySelector?.('table')) {
           return node;
         }
       }
@@ -1175,7 +1175,153 @@ _BILLING_PAGE_READY_JS = """
 """
 
 
+_NAV_BILLING_HREF_RE = re.compile(r"/dashboard/billing|tab=billing", re.I)
+_NAV_BILLING_TEXT_RE = re.compile(
+    r"^(billing(?:\s*&\s*invoices)?|账单|发票|账单与发票)$",
+    re.I,
+)
+_NAV_OVERVIEW_TEXT_RE = re.compile(r"^(overview|总览|概览)$", re.I)
+_NAV_SIBLING_TEXT_RE = re.compile(
+    r"^(settings|integrations|spending|usage|members|设置|集成|用量|支出|成员)$",
+    re.I,
+)
+_NAV_SIBLING_HREFS = (
+    "/dashboard/settings",
+    "/dashboard/integrations",
+    "/dashboard/spending",
+    "/dashboard/usage",
+)
+
+_DASHBOARD_NAV_ITEMS_JS = """
+() => {
+  // 侧栏真实结构：<nav><a title="Billing & Invoices" href="/dashboard/billing">
+  //   <span class="truncate">Billing & Invoices</span></a>
+  // 文字在内层 span，不能只读 a 的直接文本节点。
+  const norm = s => (s || '').replace(/\\s+/g, ' ').trim();
+  const isVisible = el => !!(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+  const seen = new Set();
+  const out = [];
+  for (const el of document.querySelectorAll('nav a[href], a[href*="/dashboard/"]')) {
+    if (!isVisible(el)) continue;
+    const href = (el.getAttribute('href') || '').trim();
+    const title = norm(el.getAttribute('title') || '');
+    const text = norm(el.innerText || el.textContent || '') || title;
+    if (!/\\/dashboard(\\/|$)/i.test(href) && !title) continue;
+    const key = `${href}|${title.toLowerCase()}|${text.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ text, href, title });
+  }
+  return out;
+}
+"""
+
+_BILLING_NAV_TARGET_JS = """
+() => {
+  const isVisible = el => !!(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+  const links = [...document.querySelectorAll(
+    'nav a[href="/dashboard/billing"], a[href="/dashboard/billing"], a[title="Billing & Invoices"]'
+  )];
+  const el = links.find(isVisible) || null;
+  if (!el) return null;
+  el.scrollIntoView({ block: 'center', inline: 'nearest' });
+  return el;
+}
+"""
+
+_BILLING_MONTH_MENU_SELECTOR = (
+    '.dropdown-items-container[role="menu"], '
+    '[data-radix-menu-content][role="menu"], '
+    '[data-radix-select-content][role="listbox"], '
+    '[role="menu"], [role="listbox"]'
+)
+
+
+def _nav_billing_decision(items: list) -> str:
+    """侧栏菜单：has_billing / no_billing / unknown。
+
+    免费账号不再有 Billing 入口时，Overview 旁已有 Settings、Spending 等项，
+    这时可以确认没有账单页。菜单还没画出来时返回 unknown，不能当成无账单。
+    """
+    parsed: list[tuple[str, str, str]] = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        text = re.sub(r"\s+", " ", str(item.get("text") or "")).strip()
+        title = re.sub(r"\s+", " ", str(item.get("title") or "")).strip()
+        href = str(item.get("href") or "").strip()
+        label = text or title
+        if (not label and not href) or (len(label) > 40 and not _NAV_BILLING_HREF_RE.search(href)):
+            continue
+        parsed.append((label, href, title))
+    if not parsed:
+        return "unknown"
+
+    def is_billing(text: str, href: str, title: str = "") -> bool:
+        if _NAV_BILLING_HREF_RE.search(href):
+            return True
+        return bool(
+            _NAV_BILLING_TEXT_RE.match(text) or _NAV_BILLING_TEXT_RE.match(title)
+        )
+
+    def is_overview(text: str, href: str, title: str = "") -> bool:
+        if is_billing(text, href, title):
+            return False
+        if _NAV_OVERVIEW_TEXT_RE.match(text) or _NAV_OVERVIEW_TEXT_RE.match(title):
+            return True
+        path = href.split("?", 1)[0].rstrip("/")
+        return path.endswith("/dashboard") or path.endswith("/dashboard/overview")
+
+    def is_sibling(text: str, href: str, title: str = "") -> bool:
+        if _NAV_SIBLING_TEXT_RE.match(text) or _NAV_SIBLING_TEXT_RE.match(title):
+            return True
+        href_l = href.lower()
+        return any(token in href_l for token in _NAV_SIBLING_HREFS)
+
+    if any(is_billing(text, href, title) for text, href, title in parsed):
+        return "has_billing"
+    ready = any(is_overview(text, href, title) for text, href, title in parsed) and any(
+        is_sibling(text, href, title) for text, href, title in parsed
+    )
+    if ready:
+        return "no_billing"
+    return "unknown"
+
+
+async def _read_nav_billing_decision(page, *, timeout_ms: int = 6000) -> tuple[str, list]:
+    """等侧栏出现。连续两次确认没有 Billing 才停，避免菜单刚渲染时误判。"""
+    elapsed = 0
+    step = 400
+    last_items: list = []
+    seen_no_billing = False
+    while elapsed <= timeout_ms:
+        try:
+            items = await page.evaluate(_DASHBOARD_NAV_ITEMS_JS)
+        except Exception:
+            items = []
+        if not isinstance(items, list):
+            items = []
+        last_items = items
+        decision = _nav_billing_decision(items)
+        if decision == "has_billing":
+            return decision, items
+        if decision == "no_billing":
+            if seen_no_billing:
+                return decision, items
+            seen_no_billing = True
+            await page.wait_for_timeout(1000)
+            elapsed += 1000
+            continue
+        seen_no_billing = False
+        await page.wait_for_timeout(step)
+        elapsed += step
+    return _nav_billing_decision(last_items), last_items
+
+
 _BILLING_TAB_SELECTORS = (
+    'nav a[href="/dashboard/billing"]',
+    'a[href="/dashboard/billing"]',
+    'a[title="Billing & Invoices"]',
     'a[href*="/dashboard/billing"]',
     'a[href*="tab=billing"]',
     '[role="tab"]:has-text("Billing")',
@@ -1187,27 +1333,99 @@ _BILLING_TAB_SELECTORS = (
 )
 
 
+def _on_billing_url(url: str) -> bool:
+    current = (url or "").lower()
+    return "/dashboard/billing" in current or "tab=billing" in current
+
+
 async def _open_dashboard_billing_section(page, *, account_label: str = "") -> None:
-    """主地址是 /dashboard 时，点开 Billing 分区再等 Invoices。"""
+    """主地址是 /dashboard 时，点开侧栏 Billing。点完仍停在 Overview 就直接进入账单页。
+
+    新侧栏的 Billing 常常不是第一个 ``a``，隐藏的移动端副本会让 ``.first`` 判不可见，
+    于是有菜单也不点击。
+    """
     try:
-        current = (page.url or "").lower()
+        current = page.url or ""
     except Exception:
         current = ""
-    if "/dashboard/billing" in current:
+    if _on_billing_url(current):
         return
-    for sel in _BILLING_TAB_SELECTORS:
+
+    opened = False
+    try:
+        handle = await page.evaluate_handle(_BILLING_NAV_TARGET_JS)
+        target = handle.as_element() if handle else None
+    except Exception:
+        target = None
+    if target is not None:
         try:
-            loc = page.locator(sel).first
-            if not await loc.is_visible(timeout=1500):
-                continue
-            await loc.click(timeout=3000)
+            await target.scroll_into_view_if_needed(timeout=2000)
+            await target.click(timeout=3000)
             await page.wait_for_timeout(800)
-            log.info(
-                f"{_log_prefix(account_label)}已打开 Dashboard Billing 分区: {sel}"
-            )
-            return
-        except Exception:
-            continue
+            opened = True
+            log.info(f"{_log_prefix(account_label)}已点击侧栏 Billing")
+        except Exception as e:
+            log.info(f"{_log_prefix(account_label)}点击侧栏 Billing 失败: {e}")
+
+    if not opened:
+        for sel in _BILLING_TAB_SELECTORS:
+            try:
+                loc = page.locator(sel)
+                count = await loc.count()
+                for i in range(count):
+                    item = loc.nth(i)
+                    if not await item.is_visible(timeout=500):
+                        continue
+                    await item.scroll_into_view_if_needed(timeout=2000)
+                    await item.click(timeout=3000)
+                    await page.wait_for_timeout(800)
+                    opened = True
+                    log.info(
+                        f"{_log_prefix(account_label)}已打开 Dashboard Billing 分区: {sel}"
+                    )
+                    break
+                if opened:
+                    break
+            except Exception:
+                continue
+
+    try:
+        current = page.url or ""
+    except Exception:
+        current = ""
+    if _on_billing_url(current):
+        return
+    if not opened:
+        return
+    log.info(
+        f"{_log_prefix(account_label)}侧栏 Billing 点击后仍在 Overview，直接进入账单页"
+    )
+    await page.goto(
+        "https://cursor.com/dashboard/billing",
+        wait_until="domcontentloaded",
+        timeout=20000,
+    )
+
+
+async def _billing_page_diag(page) -> str:
+    """核心区域未就绪时带上实际地址和正文，避免只看到目标 URL。"""
+    try:
+        url = page.url or ""
+    except Exception:
+        url = ""
+    try:
+        title = await page.title()
+    except Exception:
+        title = ""
+    try:
+        snippet = await page.evaluate(
+            "() => (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 160)"
+        )
+    except Exception:
+        snippet = ""
+    if not isinstance(snippet, str):
+        snippet = ""
+    return f"actual={url} title={title!r} text={snippet!r}"
 
 
 async def _wait_billing_page_ready(page, *, timeout_ms: int = 25000) -> bool:
@@ -1235,12 +1453,12 @@ _INVOICES_MONTH_TRIGGER_HANDLE_JS = """
   const monthRe = /^\\s*\\d{4}\\s*年\\s*\\d{1,2}\\s*月\\s*$|^\\s*\\d{4}[-/.]\\d{1,2}\\s*$/;
   const headings = [...document.querySelectorAll('p,h1,h2,h3,h4,div,span')]
     .filter(isVisible)
-    .filter(el => /^Invoices$/i.test(ownText(el) || norm(el.textContent || '')));
+    .filter(el => /^(?:Invoices|发票|账单)$/i.test(ownText(el) || norm(el.textContent || '')));
   for (const heading of headings) {
     let node = heading;
     for (let i = 0; i < 8 && node; i += 1, node = node.parentElement) {
       if (!node.querySelector?.('table')) continue;
-      const triggers = [...node.querySelectorAll('button[aria-haspopup="true"],button[aria-expanded],[role="combobox"]')]
+      const triggers = [...node.querySelectorAll('button[aria-haspopup],button[aria-expanded],[role="combobox"]')]
         .filter(isVisible)
         .filter(el => monthRe.test(norm(el.innerText || el.textContent || '')));
       if (triggers.length) return triggers[0];
@@ -1255,11 +1473,11 @@ _VISIBLE_BILLING_MONTH_MENU_OPTIONS_JS = """
   const norm = s => (s || '').replace(/\\s+/g, ' ').trim();
   const isVisible = el => !!(el && (el.offsetParent !== null || el.getClientRects().length > 0));
   const monthOnly = text => /^\\d{4}\\s*年\\s*\\d{1,2}\\s*月$|^\\d{4}[-/.]\\d{1,2}$/.test(norm(text));
-  const menus = [...document.querySelectorAll('.dropdown-items-container[role="menu"],[role="menu"]')]
+  const menus = [...document.querySelectorAll('.dropdown-items-container[role="menu"],[role="menu"],[role="listbox"],[data-radix-menu-content],[data-radix-select-content]')]
     .filter(isVisible)
     .map(menu => ({
       menu,
-      options: [...menu.querySelectorAll('button[role="menuitem"][data-radix-collection-item],button[role="menuitem"],[data-radix-collection-item]')]
+      options: [...menu.querySelectorAll('button[role="menuitem"][data-radix-collection-item],button[role="menuitem"],[role="menuitem"],[role="option"],[data-radix-collection-item]')]
         .filter(isVisible)
         .map(el => norm(el.innerText || el.textContent || ''))
         .filter(Boolean),
@@ -1314,7 +1532,9 @@ async def _click_visible_billing_month_option(
     option_selector = (
         '.dropdown-items-container[role="menu"] '
         'button[role="menuitem"][data-radix-collection-item], '
-        '.dropdown-items-container[role="menu"] button[role="menuitem"]'
+        '.dropdown-items-container[role="menu"] button[role="menuitem"], '
+        '[role="menu"] [role="menuitem"], '
+        '[role="listbox"] [role="option"]'
     )
     for label in labels:
         exact_re = re.compile(rf"^\s*{re.escape(label)}\s*$")
@@ -1370,9 +1590,9 @@ async def _select_billing_month_via_playwright(
         await trigger.click(timeout=3000)
         await page.wait_for_timeout(400)
         await page.wait_for_selector(
-            '.dropdown-items-container[role="menu"]',
+            _BILLING_MONTH_MENU_SELECTOR,
             state="visible",
-            timeout=4000,
+            timeout=8000,
         )
     except Exception as e:
         return BillingMonthSelectionResult("inconclusive", f"open month menu failed: {e}")
@@ -1701,17 +1921,45 @@ async def _fetch_billing_list_in_ctx(
                     )
                 except Exception as e:
                     goto_err = e
+                decision, nav_items = await _read_nav_billing_decision(page)
+                if decision == "no_billing":
+                    labels = [
+                        str(item.get("text") or "").strip()
+                        for item in nav_items
+                        if isinstance(item, dict) and str(item.get("text") or "").strip()
+                    ]
+                    log.info(
+                        f"{_log_prefix(account_label)}侧栏无 Billing 菜单，"
+                        f"视为无账单页，停止重试: {labels[:8]}"
+                    )
+                    return []
                 await _open_dashboard_billing_section(
                     page, account_label=account_label
                 )
+                if decision == "has_billing":
+                    try:
+                        current_url = page.url or ""
+                    except Exception:
+                        current_url = ""
+                    if not _on_billing_url(current_url):
+                        log.info(
+                            f"{_log_prefix(account_label)}侧栏有 Billing 但未进入账单页，"
+                            "直接打开 /dashboard/billing"
+                        )
+                        await page.goto(
+                            "https://cursor.com/dashboard/billing",
+                            wait_until="domcontentloaded",
+                            timeout=20000,
+                        )
                 ready = await _wait_billing_page_ready(page)
                 if not ready:
                     if goto_err is not None:
                         raise goto_err
-                    inconclusive_reasons.append(f"核心区域未就绪: {billing_url}")
+                    detail = await _billing_page_diag(page)
+                    inconclusive_reasons.append(f"核心区域未就绪: {billing_url} ({detail})")
                     log.info(
                         f"{_log_prefix(account_label)}账单页核心区域未就绪 "
-                        f"({attempt}/{retry_times}): {billing_url}"
+                        f"({attempt}/{retry_times}): {billing_url} {detail}"
                     )
                     if attempt < retry_times:
                         await asyncio.sleep(retry_backoff)

@@ -1,5 +1,7 @@
 import unittest
 
+import inspect
+
 from cam.exporter import (
     _BILLING_LIST_JS,
     _BILLING_URLS,
@@ -8,10 +10,90 @@ from cam.exporter import (
     _billing_month_key,
     _billing_month_select_payload,
     _fetch_billing_items_in_ctx,
+    _fetch_billing_list_in_ctx,
     _filter_paid_billing_items,
+    _nav_billing_decision,
 )
 
 _BILLING_PARSE_SCRIPTS = frozenset({_STATUS_JS, _BILLING_LIST_JS})
+
+
+class NavBillingMenuTests(unittest.TestCase):
+    def test_free_overview_menu_without_billing_stops(self):
+        """免费账号侧栏只有 Overview/Settings/Integrations/Spending，没有 Billing。"""
+        items = [
+            {"text": "Overview", "href": "/dashboard"},
+            {"text": "Settings", "href": "/dashboard/settings"},
+            {"text": "Integrations", "href": "/dashboard/integrations"},
+            {"text": "Spending", "href": "/dashboard/spending"},
+        ]
+        self.assertEqual(_nav_billing_decision(items), "no_billing")
+
+    def test_billing_label_without_href_still_counts(self):
+        """新侧栏的 Billing 可能只是文字节点，没有 href。"""
+        items = [
+            {"text": "Overview", "href": ""},
+            {"text": "Settings", "href": ""},
+            {"text": "Usage", "href": ""},
+            {"text": "Spending", "href": ""},
+            {"text": "Billing", "href": ""},
+        ]
+        self.assertEqual(_nav_billing_decision(items), "has_billing")
+
+    def test_sidebar_anchor_billing_and_invoices(self):
+        """真实侧栏是 a[href=/dashboard/billing]，title 和内层 span 都是 Billing & Invoices。"""
+        items = [
+            {"text": "Overview", "href": "/dashboard", "title": "Overview"},
+            {"text": "Spending", "href": "/dashboard/spending", "title": "Spending"},
+            {
+                "text": "Billing & Invoices",
+                "href": "/dashboard/billing",
+                "title": "Billing & Invoices",
+            },
+        ]
+        self.assertEqual(_nav_billing_decision(items), "has_billing")
+
+    def test_spending_without_billing_anchor_stops(self):
+        items = [
+            {"text": "Overview", "href": "/dashboard", "title": "Overview"},
+            {"text": "Settings", "href": "/dashboard/settings", "title": "Settings"},
+            {"text": "Spending", "href": "/dashboard/spending", "title": "Spending"},
+        ]
+        self.assertEqual(_nav_billing_decision(items), "no_billing")
+
+    def test_nav_collector_uses_billing_href_and_title(self):
+        from cam import exporter
+        js = exporter._DASHBOARD_NAV_ITEMS_JS
+        target = exporter._BILLING_NAV_TARGET_JS
+        self.assertIn('nav a[href]', js)
+        self.assertIn("title", js)
+        self.assertIn('a[href="/dashboard/billing"]', target)
+        self.assertIn('a[title="Billing & Invoices"]', target)
+
+    def test_billing_menu_item_continues(self):
+        items = [
+            {"text": "Overview", "href": "/dashboard"},
+            {"text": "Settings", "href": "/dashboard/settings"},
+            {"text": "Billing", "href": "/dashboard/billing"},
+            {"text": "Spending", "href": "/dashboard/spending"},
+        ]
+        self.assertEqual(_nav_billing_decision(items), "has_billing")
+
+    def test_incomplete_menu_stays_unknown(self):
+        self.assertEqual(
+            _nav_billing_decision([{"text": "Overview", "href": "/dashboard"}]),
+            "unknown",
+        )
+        self.assertEqual(_nav_billing_decision([]), "unknown")
+
+    def test_fetch_checks_menu_before_billing_ready_wait(self):
+        src = inspect.getsource(_fetch_billing_list_in_ctx)
+        menu_at = src.find("_read_nav_billing_decision")
+        ready_at = src.find("_wait_billing_page_ready")
+        self.assertGreater(menu_at, 0)
+        self.assertLess(menu_at, ready_at)
+        self.assertIn('decision == "no_billing"', src)
+        self.assertLess(src.find('decision == "no_billing"'), src.find("return []"))
 
 
 class InvoicePaidFilterTests(unittest.IsolatedAsyncioTestCase):
@@ -202,9 +284,12 @@ class InvoicePaidFilterTests(unittest.IsolatedAsyncioTestCase):
         fn_src = inspect.getsource(exporter._select_billing_month_via_playwright)
         click_src = inspect.getsource(exporter._click_visible_billing_month_option)
         self.assertIn("find_invoices_month_trigger", fn_src)
-        self.assertIn('.dropdown-items-container[role="menu"]', fn_src)
+        self.assertIn("_BILLING_MONTH_MENU_SELECTOR", fn_src)
+        self.assertIn('.dropdown-items-container[role="menu"]', exporter._BILLING_MONTH_MENU_SELECTOR)
+        self.assertIn('[role="listbox"]', exporter._BILLING_MONTH_MENU_SELECTOR)
         self.assertIn("_click_visible_billing_month_option", fn_src)
         self.assertIn('[role="menuitem"][data-radix-collection-item]', click_src)
+        self.assertIn('[role="listbox"] [role="option"]', click_src)
         self.assertNotIn("_BILLING_MONTH_OPTIONS_VISIBLE_JS", fn_src)
         self.assertNotIn("_BILLING_MONTH_PROBE_SELECT_JS", fn_src)
 

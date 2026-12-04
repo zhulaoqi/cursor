@@ -143,6 +143,65 @@ def _requires_system_chrome(platform: str | None = None) -> bool:
     return platform == "darwin" or platform.startswith("win")
 
 
+_CHROMIUM_IGNORE_DEFAULT_ARGS = [
+    "--enable-automation",
+    "--no-sandbox",
+    "--disable-extensions",
+    "--disable-component-extensions-with-background-pages",
+    "--disable-default-apps",
+    "--disable-component-update",
+    "--disable-features=ImprovedCookieControls,LazyFrameLoading,GlobalMediaControls,"
+    "DestroyProfileOnBrowserClose,MediaRouter,DialMediaRouteProvider,"
+    "AcceptCHFrame,AutoExpandDetailsElement,CertificateTransparencyComponentUpdater,"
+    "AvoidUnnecessaryBeforeUnloadCheckSync,Translate,HttpsUpgrades,"
+    "PaintHolding,PrivacySandboxSettings4,PushMessaging,"
+    "CalculateNativeWinOcclusion,BackForwardCache,OptimizationHints",
+]
+
+
+def _desktop_force_headed() -> bool:
+    raw = os.environ.get("BROWSER_LOGIN_FORCE_HEADED", "true").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def chromium_launch_kwargs(
+    *,
+    headless: bool | None = None,
+    proxy: str | None = None,
+) -> dict:
+    """账单页等共享浏览器的启动参数。
+
+    Windows 服务是有痕系统 Chrome。写死 headless 内置 Chromium 时，
+    桌面上看不到 Google Chrome，Cursor 账单区也经常起不来。
+    """
+    if headless is None:
+        headless = SETTINGS.headless
+    if proxy is None:
+        proxy = SETTINGS.proxy
+    if _desktop_force_headed() and _requires_system_chrome() and headless:
+        log.warning("检测到桌面平台需要有痕浏览器，已关闭 headless")
+        headless = False
+
+    kwargs: dict = {
+        "headless": headless,
+        "ignore_default_args": list(_CHROMIUM_IGNORE_DEFAULT_ARGS),
+    }
+    if _has_system_chrome():
+        kwargs["channel"] = "chrome"
+    elif _requires_system_chrome():
+        raise BrowserLoginError(
+            "当前平台必须使用系统 Google Chrome，但未检测到 Chrome。"
+            "请先安装 Google Chrome 后重试，避免误用 patchright 内置 Chromium 被检测。"
+        )
+    elif sys.platform.startswith("linux"):
+        kwargs["args"] = ["--no-sandbox", "--disable-dev-shm-usage"]
+
+    proxy_cfg = _parse_proxy(proxy or "")
+    if proxy_cfg:
+        kwargs["proxy"] = proxy_cfg
+    return kwargs
+
+
 def _launch(pw: Playwright, headless: bool, proxy: str, email_addr: str):
     """patchright 官方最佳实践：
     - launch_persistent_context（保留指纹）
@@ -157,20 +216,7 @@ def _launch(pw: Playwright, headless: bool, proxy: str, email_addr: str):
     user_data_dir = _user_data_dir_for(email_addr)
     log.info(f"user-data: {user_data_dir}")
 
-    ignore_args = [
-        "--enable-automation",
-        "--no-sandbox",
-        "--disable-extensions",
-        "--disable-component-extensions-with-background-pages",
-        "--disable-default-apps",
-        "--disable-component-update",
-        "--disable-features=ImprovedCookieControls,LazyFrameLoading,GlobalMediaControls,"
-        "DestroyProfileOnBrowserClose,MediaRouter,DialMediaRouteProvider,"
-        "AcceptCHFrame,AutoExpandDetailsElement,CertificateTransparencyComponentUpdater,"
-        "AvoidUnnecessaryBeforeUnloadCheckSync,Translate,HttpsUpgrades,"
-        "PaintHolding,PrivacySandboxSettings4,PushMessaging,"
-        "CalculateNativeWinOcclusion,BackForwardCache,OptimizationHints",
-    ]
+    ignore_args = list(_CHROMIUM_IGNORE_DEFAULT_ARGS)
 
     is_linux = sys.platform.startswith("linux")
     has_chrome = _has_system_chrome()
