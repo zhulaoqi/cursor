@@ -719,7 +719,7 @@ def _normalize_status_text(s: str) -> str:
     if not v:
         return ""
     # 中文状态映射到统一英文，避免文件名不可读
-    if "退款" in v:
+    if "退款" in v or "refund" in v:
         return "refunded"
     if "支付" in v and ("未" in v or "待" in v):
         return "open"
@@ -861,35 +861,38 @@ _STATUS_JS = """
     for (const heading of headings) {
       let node = heading;
       for (let i = 0; i < 8 && node; i += 1, node = node.parentElement) {
-        if (node.querySelector?.('button[aria-haspopup]') && node.querySelector?.('table')) return node;
+        if (node.querySelector?.('table')) return node;
       }
     }
     return null;
   };
   const card = findInvoicesCard();
   if (!card) return out;
-  for (const tr of card.querySelectorAll('tbody tr')) {
-    const a = tr.querySelector('a[href*="invoice.stripe.com"]');
-    if (!a) continue;
-    const tds = [...tr.querySelectorAll('td')];
-    if (!tds.length) continue;
-    const date = norm(tds[0]?.innerText || tds[0]?.textContent);
+  const rows = [...card.querySelectorAll('tbody tr')];
+  rows.forEach((tr, rowIndex) => {
+    const cells = [...tr.querySelectorAll('td')];
+    if (!cells.length) return;
+    const tds = cells.map(td => norm(td.innerText || td.textContent));
+    const date = tds[0] || '';
     let status = '';
-    for (const td of tds) {
-      if (td.classList.contains('capitalize')) {
-        const t = norm(td.innerText || td.textContent);
-        if (t) { status = t; break; }
+    for (const td of cells) {
+      const t = norm(td.innerText || td.textContent);
+      if (t && STATUS_KEYS.some(k => t.toLowerCase().includes(k.toLowerCase()))) {
+        status = t;
+        break;
       }
     }
-    if (!status) {
-      for (const td of tds) {
-        const t = norm(td.innerText || td.textContent).toLowerCase();
-        if (!t || t.length > 40) continue;
-        if (STATUS_KEYS.some(k => t.includes(k.toLowerCase()))) { status = t; break; }
-      }
-    }
-    out.push({ url: a.href || '', status, date });
-  }
+    const view = [...tr.querySelectorAll('a,button')].find(el => /^view$/i.test(norm(el.innerText || el.textContent || '')));
+    const stripe = tr.querySelector('a[href*="invoice.stripe.com"], a[href*="stripe.com"]');
+    const href = stripe?.href || (view && view.href) || '';
+    if (!date && !status) return;
+    out.push({
+      url: href && href.startsWith('http') ? href : '',
+      status,
+      date,
+      rowIndex,
+    });
+  });
   return out;
 }
 """
@@ -912,42 +915,48 @@ _BILLING_LIST_JS = """
     for (const heading of headings) {
       let node = heading;
       for (let i = 0; i < 8 && node; i += 1, node = node.parentElement) {
-        if (node.querySelector?.('button[aria-haspopup]') && node.querySelector?.('table')) return node;
+        if (node.querySelector?.('table')) return node;
       }
     }
     return null;
   };
-  const amountColRe = /^\\d+(?:\\.\\d+)?\\s*USD$/i;
+  const amountColRe = /^(?:\\$\\s*)?\\d{1,3}(?:,\\d{3})*(?:\\.\\d+)?(?:\\s*USD)?$|^\\d+(?:\\.\\d+)?\\s*USD$/i;
+  const moneyRe = /\\$\\s*\\d|\\d+(?:\\.\\d+)?\\s*USD/i;
   const statusLike = t => {
     const lower = (t || '').toLowerCase();
-    return STATUS_KEYS.some(k => lower.includes(k.toLowerCase()));
+    return STATUS_KEYS.some(k => lower.includes(k.toLowerCase())) || /\\brefund\\b/i.test(t || '');
   };
   const card = findInvoicesCard();
   if (!card) return out;
-  for (const tr of card.querySelectorAll('tbody tr')) {
-    const a = tr.querySelector('a[href*="invoice.stripe.com"]');
-    if (!a) continue;
+  const rows = [...card.querySelectorAll('tbody tr')];
+  rows.forEach((tr, rowIndex) => {
     const tds = [...tr.querySelectorAll('td')].map(td => norm(td.innerText || td.textContent));
-    if (!tds.length) continue;
+    if (!tds.length) return;
     const date = tds[0] || '';
     const description = tds[1] || '';
-    let status = tds[2] || '';
-    let amountText = tds[3] || '';
-    if (!statusLike(status)) {
+    let status = tds.find(statusLike) || '';
+    let amountText = tds.find(t => amountColRe.test(t) && !statusLike(t)) || '';
+    if (!amountText) {
       for (const t of tds) {
-        if (statusLike(t)) { status = t; break; }
-      }
-    }
-    if (!amountColRe.test(amountText)) {
-      for (const t of tds) {
-        if (amountColRe.test(t) || (/USD/i.test(t) && /\\d/.test(t) && t !== status && !/refunded\\s*\\(/i.test(t))) {
+        if (moneyRe.test(t) && t !== status && !/^refund\\b/i.test(t)) {
           amountText = t;
           break;
         }
       }
     }
-    out.push({ url: a.href || '', date, description, status, amountText });
-  }
+    const stripe = tr.querySelector('a[href*="invoice.stripe.com"], a[href*="stripe.com"]');
+    const view = [...tr.querySelectorAll('a,button')].find(el => /^view$/i.test(norm(el.innerText || el.textContent || '')));
+    const href = stripe?.href || (view && view.href) || '';
+    if (!date && !status && !amountText) return;
+    out.push({
+      url: href && href.startsWith('http') ? href : '',
+      date,
+      description,
+      status,
+      amountText,
+      rowIndex,
+    });
+  });
   return out;
 }
 """
@@ -982,9 +991,7 @@ _BILLING_MONTH_REFRESH_STATE_JS = """
     for (const heading of headings) {
       let node = heading;
       for (let i = 0; i < 8 && node; i += 1, node = node.parentElement) {
-        if (node.querySelector?.('button[aria-haspopup]') && node.querySelector?.('table')) {
-          return node;
-        }
+        if (node.querySelector?.('table')) return node;
       }
     }
     return null;
@@ -1005,13 +1012,18 @@ _BILLING_MONTH_REFRESH_STATE_JS = """
     state.selectedIndicator = true;
     state.triggerText = norm(trigger.innerText || trigger.textContent || trigger.getAttribute('aria-label') || trigger.getAttribute('title') || '');
   }
+  const allDates = [...card.querySelectorAll('button,[role="combobox"]')]
+    .some(el => /^all dates$/i.test(norm(el.innerText || el.textContent || '')));
+  if (allDates) {
+    state.selectedIndicator = true;
+    state.triggerText = state.triggerText || 'All dates';
+  }
   const rows = [];
   for (const tr of card.querySelectorAll('tbody tr')) {
-    const a = tr.querySelector('a[href*="invoice.stripe.com"]');
-    if (!a) continue;
     const firstCell = tr.querySelector('td');
     const date = norm(firstCell?.innerText || firstCell?.textContent || '');
-    if (date) rows.push(date);
+    if (!date || /^date\\b/i.test(date)) continue;
+    rows.push(date);
   }
   state.rowDates = rows;
   state.targetRowDates = rows.filter(date => monthKey(date) === target.value);
@@ -1086,8 +1098,10 @@ _BILLING_MONTH_TRIGGER_TEXT_JS = """
 _BILLING_MONTH_TRIGGER_SELECTOR = 'button[aria-expanded][aria-controls],button[aria-haspopup],[role="combobox"]'
 _BILLING_MONTH_OPTION_SELECTOR = '[role="option"],[role="menuitem"],[data-radix-collection-item],button'
 
+_V2_BILLING_URL = "https://cursor.com/v2/billing?status=paid,unpaid,refunded"
 _BILLING_URLS = [
-    "https://cursor.com/dashboard",           # 现行主地址，页内再进 Billing
+    _V2_BILLING_URL,                          # Usage & Billing → Billing 标签，账期和发票在这里
+    "https://cursor.com/v2/usage",            # 用量页，再点 Billing 标签
     "https://cursor.com/dashboard/billing",   # 旧深链，登录后仍可能直达
 ]
 
@@ -1147,16 +1161,17 @@ _BILLING_PAGE_READY_JS = """
     for (const heading of headings) {
       let node = heading;
       for (let i = 0; i < 8 && node; i += 1, node = node.parentElement) {
-        if (node.querySelector?.('button[aria-haspopup]') && node.querySelector?.('table')) {
-          return node;
-        }
+        if (node.querySelector?.('table')) return node;
       }
     }
     return null;
   };
   const card = findInvoicesCard();
   if (!card) return false;
-  if (card.querySelector('a[href*="invoice.stripe.com"]')) return true;
+  if (card.querySelector('a[href*="invoice.stripe.com"], a[href*="stripe.com"]')) return true;
+  const cardText = norm(card.innerText || card.textContent || '');
+  if (/\\bview\\b/i.test(cardText) && /\\$\\s*\\d|\\d+(?:\\.\\d+)?\\s*USD/i.test(cardText)) return true;
+  if (/^all dates$|\\ball dates\\b/i.test(cardText) && card.querySelector('table')) return true;
   const monthRe = /^\\s*\\d{4}\\s*年\\s*\\d{1,2}\\s*月\\s*$|^\\s*\\d{4}[-/.]\\d{1,2}\\s*$|^\\s*(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\\s+\\d{4}\\s*$/i;
   const triggerSelector = 'button[aria-expanded][aria-controls],button[aria-haspopup],[role="combobox"],button';
   for (const el of card.querySelectorAll(triggerSelector)) {
@@ -1175,9 +1190,9 @@ _BILLING_PAGE_READY_JS = """
 """
 
 
-_NAV_BILLING_HREF_RE = re.compile(r"/dashboard/billing|tab=billing", re.I)
+_NAV_BILLING_HREF_RE = re.compile(r"/dashboard/billing|/v2/billing|tab=billing", re.I)
 _NAV_BILLING_TEXT_RE = re.compile(
-    r"^(billing(?:\s*&\s*invoices)?|账单|发票|账单与发票)$",
+    r"^(billing(?:\s*&\s*invoices)?|usage\s*&\s*billing|账单|发票|账单与发票)$",
     re.I,
 )
 _NAV_OVERVIEW_TEXT_RE = re.compile(r"^(overview|总览|概览)$", re.I)
@@ -1201,12 +1216,12 @@ _DASHBOARD_NAV_ITEMS_JS = """
   const isVisible = el => !!(el && (el.offsetParent !== null || el.getClientRects().length > 0));
   const seen = new Set();
   const out = [];
-  for (const el of document.querySelectorAll('nav a[href], a[href*="/dashboard/"]')) {
+  for (const el of document.querySelectorAll('nav a[href], a[href*="/dashboard/"], a[href*="/v2/"]')) {
     if (!isVisible(el)) continue;
     const href = (el.getAttribute('href') || '').trim();
     const title = norm(el.getAttribute('title') || '');
     const text = norm(el.innerText || el.textContent || '') || title;
-    if (!/\\/dashboard(\\/|$)/i.test(href) && !title) continue;
+    if (!/\\/dashboard(\\/|$)|\\/v2\\//i.test(href) && !title) continue;
     const key = `${href}|${title.toLowerCase()}|${text.toLowerCase()}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -1218,11 +1233,20 @@ _DASHBOARD_NAV_ITEMS_JS = """
 
 _BILLING_NAV_TARGET_JS = """
 () => {
+  const norm = s => (s || '').replace(/\\s+/g, ' ').trim();
   const isVisible = el => !!(el && (el.offsetParent !== null || el.getClientRects().length > 0));
   const links = [...document.querySelectorAll(
-    'nav a[href="/dashboard/billing"], a[href="/dashboard/billing"], a[title="Billing & Invoices"]'
+    '[role="tab"], nav a[href="/v2/billing"], a[href="/v2/billing"], a[href="/dashboard/billing"], a[title="Billing & Invoices"]'
   )];
-  const el = links.find(isVisible) || null;
+  const exact = /^(Billing|账单)$/i;
+  const el = links.find(node => {
+    if (!isVisible(node)) return false;
+    const href = node.getAttribute('href') || '';
+    const text = norm(node.innerText || node.textContent || '');
+    const title = norm(node.getAttribute('title') || '');
+    return href.includes('/v2/billing') || href.includes('/dashboard/billing')
+      || exact.test(text) || exact.test(title) || title === 'Billing & Invoices';
+  }) || null;
   if (!el) return null;
   el.scrollIntoView({ block: 'center', inline: 'nearest' });
   return el;
@@ -1319,6 +1343,9 @@ async def _read_nav_billing_decision(page, *, timeout_ms: int = 6000) -> tuple[s
 
 
 _BILLING_TAB_SELECTORS = (
+    'a[href="/v2/billing"]',
+    'nav a[href="/v2/billing"]',
+    '[role="tab"]',
     'nav a[href="/dashboard/billing"]',
     'a[href="/dashboard/billing"]',
     'a[title="Billing & Invoices"]',
@@ -1335,7 +1362,37 @@ _BILLING_TAB_SELECTORS = (
 
 def _on_billing_url(url: str) -> bool:
     current = (url or "").lower()
-    return "/dashboard/billing" in current or "tab=billing" in current
+    return "/v2/billing" in current or "/dashboard/billing" in current or "tab=billing" in current
+
+
+_EXACT_BILLING_TAB_RE = re.compile(r"^\s*(Billing|账单)\s*$", re.I)
+
+
+async def _click_billing_tab(page, *, account_label: str = "") -> bool:
+    """v2 的 /billing 默认停在 Overview，发票和账期在页内 Billing 标签。"""
+    for sel in ('[role="tab"]', 'a[href="/v2/billing"]', 'a[href*="/v2/billing"]', 'button'):
+        try:
+            loc = page.locator(sel)
+            count = await loc.count()
+        except Exception:
+            continue
+        for i in range(count):
+            item = loc.nth(i)
+            try:
+                if not await item.is_visible(timeout=400):
+                    continue
+                href = (await item.get_attribute("href") or "")
+                text = re.sub(r"\s+", " ", await item.inner_text() or "").strip()
+                if "/v2/billing" not in href and not _EXACT_BILLING_TAB_RE.match(text):
+                    continue
+                await item.scroll_into_view_if_needed(timeout=2000)
+                await item.click(timeout=3000)
+                await page.wait_for_timeout(800)
+                log.info(f"{_log_prefix(account_label)}已打开 Billing 标签: {text or href}")
+                return True
+            except Exception:
+                continue
+    return False
 
 
 async def _open_dashboard_billing_section(page, *, account_label: str = "") -> None:
@@ -1348,7 +1405,9 @@ async def _open_dashboard_billing_section(page, *, account_label: str = "") -> N
         current = page.url or ""
     except Exception:
         current = ""
-    if _on_billing_url(current):
+    if await _click_billing_tab(page, account_label=account_label):
+        return
+    if _on_billing_url(current) and "/v2/" not in current.lower():
         return
 
     opened = False
@@ -1393,18 +1452,19 @@ async def _open_dashboard_billing_section(page, *, account_label: str = "") -> N
         current = page.url or ""
     except Exception:
         current = ""
-    if _on_billing_url(current):
+    if "/dashboard/billing" in current.lower() and "/v2/" not in current.lower():
         return
-    if not opened:
+    if "/v2/billing" in current.lower():
         return
     log.info(
-        f"{_log_prefix(account_label)}侧栏 Billing 点击后仍在 Overview，直接进入账单页"
+        f"{_log_prefix(account_label)}未进入发票页，直接打开 /v2/billing"
     )
     await page.goto(
-        "https://cursor.com/dashboard/billing",
+        _V2_BILLING_URL,
         wait_until="domcontentloaded",
         timeout=20000,
     )
+    await _click_billing_tab(page, account_label=account_label)
 
 
 async def _billing_page_diag(page) -> str:
@@ -1571,6 +1631,12 @@ async def _select_billing_month_via_playwright(
 
     trigger = await _find_invoices_month_trigger(page)
     if trigger is None:
+        if await _billing_dates_filter_is_all(page):
+            log.info(
+                f"{_log_prefix(account_label)}发票日期筛选为 All dates，"
+                "按 Date 列过滤账期"
+            )
+            return BillingMonthSelectionResult("selected")
         log.info(f"{_log_prefix(account_label)}账单页未找到 Invoices 月份过滤器")
         return BillingMonthSelectionResult("inconclusive", "invoice trigger not found")
 
@@ -1880,18 +1946,113 @@ async def _read_billing_list_items(page) -> tuple[list, list[dict]]:
     return found_rows, _billing_list_items_from_rows(found_rows)
 
 
+_ALL_DATES_FILTER_JS = """
+() => {
+  const norm = s => (s || '').replace(/\\s+/g, ' ').trim();
+  const isVisible = el => !!(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+  return [...document.querySelectorAll('button, [role="combobox"]')].some(el => {
+    if (!isVisible(el)) return false;
+    return /^all dates$/i.test(norm(el.innerText || el.textContent || ''));
+  });
+}
+"""
+
+
+async def _billing_dates_filter_is_all(page) -> bool:
+    try:
+        return bool(await page.evaluate(_ALL_DATES_FILTER_JS))
+    except Exception:
+        return False
+
+
 def _billing_list_items_from_rows(found_rows: list) -> list[dict]:
-    return [
-        {
-            "url": str(r.get("url", "")),
-            "date": str(r.get("date", "")),
-            "description": str(r.get("description", "")),
-            "status": str(r.get("status", "")),
-            "amountText": str(r.get("amountText", "")),
-        }
-        for r in (found_rows or [])
-        if isinstance(r, dict) and str(r.get("url", "")).startswith("http")
-    ]
+    items: list[dict] = []
+    for r in found_rows or []:
+        if not isinstance(r, dict):
+            continue
+        date = str(r.get("date", "") or "")
+        status = str(r.get("status", "") or "")
+        amount = str(r.get("amountText", "") or "")
+        url = str(r.get("url", "") or "")
+        if not date and not status and not amount:
+            continue
+        if url and not url.startswith("http"):
+            url = ""
+        items.append({
+            "url": url,
+            "date": date,
+            "description": str(r.get("description", "") or ""),
+            "status": status,
+            "amountText": amount,
+            "rowIndex": r.get("rowIndex"),
+        })
+    return items
+
+
+async def _resolve_invoice_view_urls(page, items: list[dict]) -> list[dict]:
+    """列表里的 View 点进去才是发票页。没有直链时点击该行 View，拿走弹出的地址。"""
+    resolved: list[dict] = []
+    for item in items:
+        url = str(item.get("url") or "")
+        if url.startswith("http"):
+            resolved.append(item)
+            continue
+        row_index = item.get("rowIndex")
+        if not isinstance(row_index, int):
+            resolved.append(item)
+            continue
+        opened = await _open_invoice_view_url(page, row_index)
+        if opened:
+            copied = dict(item)
+            copied["url"] = opened
+            resolved.append(copied)
+        else:
+            resolved.append(item)
+    return resolved
+
+
+async def _open_invoice_view_url(page, row_index: int) -> str:
+    row = page.locator("table tbody tr").nth(row_index)
+    view = row.get_by_role("link", name=re.compile(r"^\s*View\s*$", re.I))
+    if await view.count() == 0:
+        view = row.get_by_role("button", name=re.compile(r"^\s*View\s*$", re.I))
+    if await view.count() == 0:
+        view = row.locator("a, button").filter(has_text=re.compile(r"^\s*View\s*$", re.I))
+    if await view.count() == 0:
+        return ""
+    target = view.first
+    try:
+        async with page.context.expect_page(timeout=8000) as popup_info:
+            await target.click(timeout=3000)
+        popup = await popup_info.value
+        try:
+            await popup.wait_for_load_state("domcontentloaded", timeout=15000)
+        except Exception:
+            pass
+        url = popup.url or ""
+        await popup.close()
+        return url if url.startswith("http") else ""
+    except Exception:
+        try:
+            before = page.url
+        except Exception:
+            before = ""
+        try:
+            await target.click(timeout=3000)
+            await page.wait_for_timeout(1200)
+        except Exception:
+            return ""
+        try:
+            current = page.url or ""
+        except Exception:
+            return ""
+        if current.startswith("http") and current != before and "cursor.com/v2/billing" not in current:
+            try:
+                await page.go_back(wait_until="domcontentloaded", timeout=15000)
+            except Exception:
+                pass
+            return current
+        return ""
 
 
 async def _fetch_billing_list_in_ctx(
@@ -1944,13 +2105,14 @@ async def _fetch_billing_list_in_ctx(
                     if not _on_billing_url(current_url):
                         log.info(
                             f"{_log_prefix(account_label)}侧栏有 Billing 但未进入账单页，"
-                            "直接打开 /dashboard/billing"
+                            "直接打开 /v2/billing"
                         )
                         await page.goto(
-                            "https://cursor.com/dashboard/billing",
+                            _V2_BILLING_URL,
                             wait_until="domcontentloaded",
                             timeout=20000,
                         )
+                        await _click_billing_tab(page, account_label=account_label)
                 ready = await _wait_billing_page_ready(page)
                 if not ready:
                     if goto_err is not None:
@@ -2066,6 +2228,7 @@ async def _fetch_billing_list_in_ctx(
 async def _fetch_billing_items_in_ctx(page, invoice_month: str = "") -> list[tuple[str, str, str]]:
     """在已有 page 对象上抓取账单页状态列表，返回 [(url, status, date), ...]。"""
     raw = await _fetch_billing_list_in_ctx(page, invoice_month=invoice_month)
+    raw = await _resolve_invoice_view_urls(page, raw)
     items: list[tuple[str, str, str]] = [
         (
             r["url"],

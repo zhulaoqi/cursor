@@ -129,11 +129,71 @@ _CURRENT_PLAN_TEXT_JS = """
 """
 
 
+_PLAN_NAME_RE = re.compile(
+    r"\b(Ultra|Pro\+|Pro\s*Plus|Pro|Teams|Team|Business|Enterprise|Hobby|Free)\b",
+    re.I,
+)
+
+
+def _canonical_plan_name(raw: str) -> str:
+    compact = re.sub(r"\s+", "", raw or "")
+    key = compact.lower()
+    if key in ("pro+", "proplus"):
+        return "ProPlus"
+    if key == "teams":
+        return "Team"
+    known = {
+        "ultra": "Ultra",
+        "pro": "Pro",
+        "team": "Team",
+        "business": "Business",
+        "enterprise": "Enterprise",
+        "hobby": "Hobby",
+        "free": "Free",
+    }
+    return known.get(key, compact)
+
+
+def _money_in_text(text: str) -> Optional[Decimal]:
+    matches = list(re.finditer(
+        r"(?:\$|USD\s*)\s*(\d[\d,]*(?:\.\d+)?)|(\d[\d,]*(?:\.\d+)?)\s*(?:USD|美元)",
+        text or "",
+        re.I,
+    ))
+    if not matches:
+        return None
+    raw = (matches[-1].group(1) or matches[-1].group(2) or "").replace(",", "")
+    try:
+        amount = Decimal(raw)
+    except (InvalidOperation, ValueError):
+        return None
+    if not amount.is_finite():
+        return None
+    return amount
+
+
 def extract_current_plan_amount_from_text(text: str) -> Optional[Decimal]:
     """只从 Current Plan 附近提取金额，避免把额度/用量数字误当套餐金额。"""
     normalized = re.sub(r"\s+", " ", str(text or "")).strip()
     if not normalized:
         return None
+    your_plan = re.search(r"your\s+current\s+plan", normalized, re.I)
+    if your_plan:
+        before = normalized[max(0, your_plan.start() - 220): your_plan.start()]
+        amount = _money_in_text(before)
+        if amount is not None:
+            return amount
+    overview = re.search(
+        r"\b(?:Ultra|Pro\+|Pro\s*Plus|Pro|Teams|Team|Business|Enterprise)\s+"
+        r"\$\s*(\d[\d,]*(?:\.\d+)?)\s*/\s*mo\s+Renews\b",
+        normalized,
+        re.I,
+    )
+    if overview:
+        try:
+            return Decimal(overview.group(1).replace(",", ""))
+        except (InvalidOperation, ValueError):
+            return None
     match_label = re.search(r"current\s+plan|当前\s*套餐|当前\s*计划", normalized, re.I)
     if not match_label:
         return None
@@ -202,22 +262,36 @@ def plan_snapshot_from_spending_full_text(full_text: str) -> Optional[PlanInfo]:
 
 
 def extract_plan_name_from_spending_text(text: str) -> str:
-    """从消费页全文提取 Current Plan 档位名（如 Ultra）。"""
+    """从账单页提取当前套餐名。
+
+    新页面要点开套餐卡片右上角「…」，在 Adjust your plan 里读 Your current plan。
+    卡片标题 ``Ultra $200/mo Renews ...`` 作为打不开弹层时的兜底。
+    """
     normalized = re.sub(r"\s+", " ", str(text or "")).strip()
     if not normalized:
         return ""
+    your_plan = re.search(r"your\s+current\s+plan", normalized, re.I)
+    if your_plan:
+        before = normalized[max(0, your_plan.start() - 220): your_plan.start()]
+        names = list(_PLAN_NAME_RE.finditer(before))
+        if names:
+            return _canonical_plan_name(names[-1].group(1))
+    overview = re.search(
+        r"\b(Ultra|Pro\+|Pro\s*Plus|Pro|Teams|Team|Business|Enterprise)\s+"
+        r"\$\s*\d[\d,]*(?:\.\d+)?\s*/\s*mo\s+Renews\b",
+        normalized,
+        re.I,
+    )
+    if overview:
+        return _canonical_plan_name(overview.group(1))
     m = re.search(r"current\s+plan", normalized, re.I)
     if not m:
         return ""
     window = normalized[m.start() : m.start() + 420]
-    name_m = re.search(
-        r"\b(Ultra|Pro\s*Plus|Pro|Team|Business|Enterprise|Free|Hobby)\b",
-        window,
-        re.I,
-    )
+    name_m = _PLAN_NAME_RE.search(window)
     if not name_m:
         return ""
-    return re.sub(r"\s+", "", name_m.group(1))
+    return _canonical_plan_name(name_m.group(1))
 
 
 def extract_on_demand_spending_amount_from_text(text: str) -> Optional[Decimal]:
@@ -284,15 +358,31 @@ def _extract_on_demand_sentence_enabled(normalized: str) -> Optional[bool]:
     return None
 
 
+def _extract_allow_additional_usage(normalized: str) -> Optional[bool]:
+    """v2 账单页用 Allow additional usage 开关表示按需是否开启。"""
+    match = re.search(r"allow additional usage|允许额外用量|允许额外使用", normalized, re.I)
+    if not match:
+        return None
+    window = normalized[match.end(): match.end() + 40]
+    state = re.search(r"\b(on|off|enabled|disabled)\b", window, re.I)
+    if not state:
+        return None
+    return state.group(1).lower() in ("on", "enabled")
+
+
 def parse_on_demand_panel_from_text(text: str) -> OnDemandPanelParse:
     """解析 On-Demand Usage：当前开关以 Monthly Limit 下拉为准，其次文案；曾开通=当前关且行内金额>0。"""
     normalized = re.sub(r"\s+", " ", str(text or "")).strip()
     spend = extract_on_demand_spending_amount_from_text(normalized)
-    ml = _extract_on_demand_from_monthly_limit_block(normalized)
-    if ml is not None:
-        current = ml
+    additional = _extract_allow_additional_usage(normalized)
+    if additional is not None:
+        current = additional
     else:
-        current = _extract_on_demand_sentence_enabled(normalized)
+        ml = _extract_on_demand_from_monthly_limit_block(normalized)
+        if ml is not None:
+            current = ml
+        else:
+            current = _extract_on_demand_sentence_enabled(normalized)
     historical = current is False and spend is not None and spend > 0
     return OnDemandPanelParse(
         currently_enabled=current,
@@ -409,11 +499,67 @@ def _extract_on_demand_from_monthly_limit_block(normalized: str) -> Optional[boo
     return None
 
 
+_OPEN_ADJUST_PLAN_JS = """
+() => {
+  const norm = s => (s || '').replace(/\\s+/g, ' ').trim();
+  const isVisible = el => !!(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+  const planRe = /\\b(Ultra|Pro\\+|Pro|Teams|Team)\\b/;
+  let host = null;
+  for (const el of document.querySelectorAll('section, div, article')) {
+    if (!isVisible(el)) continue;
+    const text = norm(el.innerText || '');
+    if (text.length < 8 || text.length > 420) continue;
+    if (!planRe.test(text) || !/\\$\\s*\\d+/.test(text)) continue;
+    if (!/renews|\\/mo/i.test(text)) continue;
+    if (/adjust your plan/i.test(text)) continue;
+    host = el;
+    if (text.length < 220) break;
+  }
+  if (!host) return false;
+  const buttons = [...host.querySelectorAll('button')].filter(isVisible);
+  const btn = buttons.find(button => {
+    const label = norm(
+      `${button.getAttribute('aria-label') || ''} ${button.getAttribute('title') || ''} ${button.innerText || ''}`
+    );
+    return /more|option|menu|adjust|\\.\\.\\./i.test(label) || label === '';
+  }) || buttons[buttons.length - 1];
+  if (!btn) return false;
+  btn.click();
+  return true;
+}
+"""
+
+_ADDITIONAL_USAGE_SWITCH_JS = """
+() => {
+  const norm = s => (s || '').replace(/\\s+/g, ' ').trim();
+  const isVisible = el => !!(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+  for (const el of document.querySelectorAll('div, section, label, p, span')) {
+    if (!isVisible(el)) continue;
+    const own = norm([...el.childNodes]
+      .filter(node => node.nodeType === Node.TEXT_NODE)
+      .map(node => node.textContent || '')
+      .join(' '));
+    const text = own || norm(el.innerText || '');
+    if (!/allow additional usage|允许额外用量|允许额外使用/i.test(text) || text.length > 80) continue;
+    let node = el;
+    for (let i = 0; i < 6 && node; i += 1, node = node.parentElement) {
+      const sw = node.querySelector('[role="switch"], button[aria-checked], input[type="checkbox"]');
+      if (!sw) continue;
+      const aria = sw.getAttribute('aria-checked');
+      if (aria === 'true' || sw.checked) return true;
+      if (aria === 'false') return false;
+    }
+  }
+  return null;
+}
+"""
+
+
 def _plan_page_urls() -> list[str]:
     base = CURSOR_WEB_BASE.rstrip("/")
     seen: set[str] = set()
     out: list[str] = []
-    for path in ("/cn/dashboard/spending", "/en/dashboard/spending"):
+    for path in ("/v2/billing", "/cn/dashboard/spending", "/en/dashboard/spending"):
         u = f"{base}{path}"
         if u not in seen:
             seen.add(u)
@@ -438,7 +584,8 @@ def _looks_like_spending_shell_only(full_text: str) -> bool:
         "billing" in low or "members" in low or "settings" in low
     )
     has_core = bool(re.search(
-        r"current\s+plan|on[\s\-–—]*demand\s+spending|monthly\s+limit|"
+        r"current\s+plan|your\s+current\s+plan|allow additional usage|"
+        r"\b(?:ultra|pro\+|pro|teams)\b\s+\$\s*\d|on[\s\-–—]*demand\s+spending|monthly\s+limit|"
         r"当前\s*套餐|按需(?:支出|消费)|每月(?:额度)?限额",
         normalized,
         re.I,
@@ -511,6 +658,46 @@ async def _scroll_spending_page(page) -> None:
         pass
 
 
+async def _reveal_adjust_plan_text(page) -> str:
+    """点套餐卡片右上角三个点，读 Adjust your plan 里的 Your current plan。"""
+    try:
+        await page.evaluate(_OPEN_ADJUST_PLAN_JS)
+    except Exception:
+        return ""
+    text = ""
+    for _ in range(8):
+        await page.wait_for_timeout(400)
+        text = str(await page.evaluate(_AGGREGATE_PAGE_TEXT_JS) or "")
+        if re.search(r"your\s+current\s+plan|adjust your plan", text, re.I):
+            return text
+    return text
+
+
+async def _read_additional_usage_enabled(page) -> Optional[bool]:
+    try:
+        value = await page.evaluate(_ADDITIONAL_USAGE_SWITCH_JS)
+    except Exception:
+        return None
+    if value is True or value is False:
+        return value
+    return None
+
+
+def _with_additional_usage(
+    info: SpendingPanelInfo,
+    enabled: Optional[bool],
+) -> SpendingPanelInfo:
+    if enabled is None or info.on_demand_enabled is not None:
+        return info
+    return SpendingPanelInfo(
+        plan_name=info.plan_name,
+        on_demand_enabled=enabled,
+        error="" if enabled is not None else info.error,
+        plan_snapshot=info.plan_snapshot,
+        on_demand_historical=info.on_demand_historical,
+    )
+
+
 async def _poll_spending_full_text(page) -> str:
     await _scroll_spending_page(page)
     await page.wait_for_timeout(_SPENDING_INIT_SETTLE_MS)
@@ -538,9 +725,16 @@ async def _fetch_spending_panel_on_page(page, *, silent: bool) -> SpendingPanelI
             except Exception:
                 pass
             full_text = await _poll_spending_full_text(page)
+            revealed = await _reveal_adjust_plan_text(page)
+            if revealed:
+                full_text = f"{full_text}\n{revealed}"
             info = _spending_info_from_full_text(
                 full_text, silent=silent, log_url=page.url, log_status=status
             )
+            if info is not None:
+                info = _with_additional_usage(
+                    info, await _read_additional_usage_enabled(page)
+                )
             if info is not None:
                 return info
             if _looks_like_spending_shell_only(full_text):
@@ -635,8 +829,11 @@ async def _fetch_plan_info_with_cookie(cookie_val: str) -> PlanInfo:
                             await page.wait_for_load_state("networkidle", timeout=12000)
                         except Exception:
                             pass
+                        revealed = await _reveal_adjust_plan_text(page)
                         for _ in range(12):
                             text = str(await page.evaluate(_CURRENT_PLAN_TEXT_JS) or "")
+                            if revealed:
+                                text = f"{text}\n{revealed}"
                             info = extract_current_plan_info_from_text(text)
                             if info.status == "active":
                                 log.info(f"套餐页面解析成功 url={page.url} status={status} amount={info.amount}")

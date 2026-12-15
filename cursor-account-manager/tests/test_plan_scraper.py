@@ -18,10 +18,34 @@ class PlanScraperTests(unittest.TestCase):
         self.assertEqual(
             plan_scraper._plan_page_urls(),
             [
+                "https://cursor.com/v2/billing",
                 "https://cursor.com/cn/dashboard/spending",
                 "https://cursor.com/en/dashboard/spending",
             ],
         )
+
+    def test_adjust_plan_dialog_reads_current_plan_before_label(self):
+        text = (
+            "Adjust your plan Monthly Annual "
+            "Pro $20 /mo Downgrade Pro+ $60 /mo Downgrade "
+            "Ultra $200 /mo Your current plan Teams $40 /user/mo"
+        )
+        self.assertEqual(plan_scraper.extract_plan_name_from_spending_text(text), "Ultra")
+        self.assertEqual(
+            plan_scraper.extract_current_plan_amount_from_text(text),
+            Decimal("200"),
+        )
+
+    def test_overview_card_reads_plan_before_renews(self):
+        text = "Ultra $200/mo Renews Dec 24, 2026 4% of Grok Models"
+        self.assertEqual(plan_scraper.extract_plan_name_from_spending_text(text), "Ultra")
+        info = plan_scraper.extract_current_plan_info_from_text(text)
+        self.assertEqual(info.status, "active")
+        self.assertEqual(info.amount, Decimal("200"))
+
+    def test_allow_additional_usage_on_means_enabled(self):
+        text = "Allow additional usage On Monthly spend limit Off"
+        self.assertIs(plan_scraper.extract_on_demand_enabled_from_text(text), True)
 
     def test_extract_current_plan_amount_prefers_value_near_current_plan(self):
         text = "Current Plan Team $200 / month Included usage 40000 credits"

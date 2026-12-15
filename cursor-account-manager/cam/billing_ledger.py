@@ -21,9 +21,15 @@ from .models import Account
 
 log = get("billing_ledger")
 
-_AMOUNT_COL_RE = re.compile(r"(?P<amt>\d+(?:\.\d+)?)\s*USD", re.I)
+_AMOUNT_COL_RE = re.compile(
+    r"(?:\$\s*(?P<dollar>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)"
+    r"|(?P<usd>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*USD)",
+    re.I,
+)
 _REFUND_IN_STATUS_RE = re.compile(
-    r"refunded\s*\(\s*(?P<amt>\d+(?:\.\d+)?)\s*(?:USD|usd)?\s*\)",
+    r"refund(?:ed)?\s*(?:\(\s*)?(?:USD\s*)?\$?\s*"
+    r"(?P<amt>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)"
+    r"(?:\s*(?:USD|usd))?\s*\)?",
     re.I,
 )
 
@@ -63,7 +69,9 @@ def parse_amount_usd(text: str) -> Optional[Decimal]:
         return None
     m = _AMOUNT_COL_RE.search(s)
     if m:
-        return Decimal(m.group("amt"))
+        raw = (m.group("dollar") or m.group("usd") or "").replace(",", "")
+        if raw:
+            return Decimal(raw)
     m2 = re.search(r"(?P<amt>\d+(?:\.\d+)?)", s)
     if m2:
         return Decimal(m2.group("amt"))

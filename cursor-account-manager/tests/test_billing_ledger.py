@@ -20,12 +20,17 @@ from cam.exporter import (
 def test_parse_amount_usd():
     assert parse_amount_usd("63.96 USD") == Decimal("63.96")
     assert parse_amount_usd("21.32 USD") == Decimal("21.32")
+    assert parse_amount_usd("$700.00") == Decimal("700.00")
+    assert parse_amount_usd("$1,617.96") == Decimal("1617.96")
 
 
 def test_parse_refunded_with_amount_in_status():
     status, refund_amt = parse_refund_amount_from_status("Refunded (12.07 USD)")
     assert status == "refunded"
     assert refund_amt == Decimal("12.07")
+    status, refund_amt = parse_refund_amount_from_status("Refund $1.96")
+    assert status == "refunded"
+    assert refund_amt == Decimal("1.96")
 
 
 def test_net_spend_april_2026_screenshot_sample():

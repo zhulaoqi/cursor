@@ -68,6 +68,7 @@ class NavBillingMenuTests(unittest.TestCase):
         self.assertIn('nav a[href]', js)
         self.assertIn("title", js)
         self.assertIn('a[href="/dashboard/billing"]', target)
+        self.assertIn('a[href="/v2/billing"]', target)
         self.assertIn('a[title="Billing & Invoices"]', target)
 
     def test_billing_menu_item_continues(self):
@@ -176,7 +177,9 @@ class InvoicePaidFilterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("ready", _BILLING_MONTH_REFRESH_STATE_JS)
 
     def test_billing_pages_dashboard_tried_first_for_speed(self):
-        self.assertEqual(_BILLING_URLS[0], "https://cursor.com/dashboard")
+        self.assertTrue(_BILLING_URLS[0].startswith("https://cursor.com/v2/billing"))
+        self.assertIn("status=paid,unpaid,refunded", _BILLING_URLS[0])
+        self.assertIn("https://cursor.com/v2/usage", _BILLING_URLS)
         self.assertIn("https://cursor.com/dashboard/billing", _BILLING_URLS)
         self.assertNotIn("https://cursor.com/settings/billing", _BILLING_URLS)
         self.assertNotIn("https://cursor.com/cn/dashboard/billing", _BILLING_URLS)
