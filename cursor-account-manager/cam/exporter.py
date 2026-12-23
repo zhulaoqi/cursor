@@ -926,7 +926,13 @@ _BILLING_LIST_JS = """
     const lower = (t || '').toLowerCase();
     return STATUS_KEYS.some(k => lower.includes(k.toLowerCase())) || /\\brefund\\b/i.test(t || '');
   };
-  const card = findInvoicesCard();
+  let card = findInvoicesCard();
+  if (!card) {
+    card = [...document.querySelectorAll('table')].find(table => {
+      const head = norm(table.innerText || '').slice(0, 400);
+      return /date/i.test(head) && /amount/i.test(head) && /view/i.test(head);
+    }) || null;
+  }
   if (!card) return out;
   const rows = [...card.querySelectorAll('tbody tr')];
   rows.forEach((tr, rowIndex) => {
@@ -1129,6 +1135,11 @@ class BillingMonthSelectionResult:
     @property
     def inconclusive(self) -> bool:
         return self.status == "inconclusive"
+
+    @property
+    def listed(self) -> bool:
+        """All dates 发票表已展开，按 Date 列过滤，不再切换月份。"""
+        return self.status == "listed"
 
 
 _INVOICE_TRIGGER_EXACT_MONTH_RE = re.compile(
@@ -1636,7 +1647,7 @@ async def _select_billing_month_via_playwright(
                 f"{_log_prefix(account_label)}发票日期筛选为 All dates，"
                 "按 Date 列过滤账期"
             )
-            return BillingMonthSelectionResult("selected")
+            return BillingMonthSelectionResult("listed")
         log.info(f"{_log_prefix(account_label)}账单页未找到 Invoices 月份过滤器")
         return BillingMonthSelectionResult("inconclusive", "invoice trigger not found")
 
@@ -1802,6 +1813,12 @@ async def _select_billing_month_in_ctx(
                 "不在 Invoices 下拉且无历史账单"
             )
             return result
+        if result.listed:
+            log.info(
+                f"{_log_prefix(account_label)}发票列表为 All dates，"
+                f"不切换月份，按 Date 列过滤 {payload['value']}"
+            )
+            return result
         if result.selected:
             refreshed = await _wait_for_billing_month_refresh(
                 page,
@@ -1950,9 +1967,10 @@ _ALL_DATES_FILTER_JS = """
 () => {
   const norm = s => (s || '').replace(/\\s+/g, ' ').trim();
   const isVisible = el => !!(el && (el.offsetParent !== null || el.getClientRects().length > 0));
-  return [...document.querySelectorAll('button, [role="combobox"]')].some(el => {
+  return [...document.querySelectorAll('button, [role="combobox"], [role="button"], a, div, span')].some(el => {
     if (!isVisible(el)) return false;
-    return /^all dates$/i.test(norm(el.innerText || el.textContent || ''));
+    const text = norm(el.innerText || el.textContent || '');
+    return text.length > 0 && text.length <= 40 && /^all dates$/i.test(text);
   });
 }
 """
@@ -2132,6 +2150,7 @@ async def _fetch_billing_list_in_ctx(
                         f"Invoices 区域已就绪，继续解析: {billing_url}"
                     )
 
+                visible_items: list[dict] | None = None
                 if requested_month:
                     selection = await _select_billing_month_in_ctx(
                         page,
@@ -2141,11 +2160,18 @@ async def _fetch_billing_list_in_ctx(
                     if selection.confirmed_empty:
                         return []
                     if selection.inconclusive:
-                        inconclusive_reasons.append(
-                            f"未确认可切换到目标月份: {billing_url} "
-                            f"month={requested_month} reason={selection.reason}"
+                        _, visible_items = await _read_billing_list_items(page)
+                        if not visible_items:
+                            inconclusive_reasons.append(
+                                f"未确认可切换到目标月份: {billing_url} "
+                                f"month={requested_month} reason={selection.reason}"
+                            )
+                            continue
+                        log.info(
+                            f"{_log_prefix(account_label)}月份控件未切到 "
+                            f"{requested_month}，发票表已有 {len(visible_items)} 行，"
+                            "按 Date 列过滤"
                         )
-                        continue
 
                 if not await _billing_page_auth_ok(page):
                     inconclusive_reasons.append(f"未登录或会话失效: {billing_url}")
@@ -2158,8 +2184,11 @@ async def _fetch_billing_list_in_ctx(
                         await asyncio.sleep(retry_backoff)
                     continue
 
-                found_rows, items = await _read_billing_list_items(page)
-                if await _billing_page_is_loading(page):
+                if visible_items is not None:
+                    found_rows, items = visible_items, visible_items
+                else:
+                    found_rows, items = await _read_billing_list_items(page)
+                if visible_items is None and await _billing_page_is_loading(page):
                     inconclusive_reasons.append(f"列表仍在加载: {billing_url}")
                     log.info(
                         f"{_log_prefix(account_label)}账单列表仍在加载 "

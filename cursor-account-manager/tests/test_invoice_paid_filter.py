@@ -3,6 +3,7 @@ import unittest
 import inspect
 
 from cam.exporter import (
+    BillingMonthSelectionResult,
     _BILLING_LIST_JS,
     _BILLING_URLS,
     _BILLING_MONTH_REFRESH_STATE_JS,
@@ -86,6 +87,12 @@ class NavBillingMenuTests(unittest.TestCase):
             "unknown",
         )
         self.assertEqual(_nav_billing_decision([]), "unknown")
+
+    def test_all_dates_list_is_not_an_inconclusive_month_switch(self):
+        result = BillingMonthSelectionResult("listed")
+        self.assertTrue(result.listed)
+        self.assertFalse(result.inconclusive)
+        self.assertFalse(result.selected)
 
     def test_fetch_checks_menu_before_billing_ready_wait(self):
         src = inspect.getsource(_fetch_billing_list_in_ctx)
@@ -277,7 +284,7 @@ class InvoicePaidFilterTests(unittest.IsolatedAsyncioTestCase):
         finally:
             exporter._select_billing_month_in_ctx = original
 
-        self.assertFalse(page.parsed, "月份选择未确认后不应解析行")
+        self.assertTrue(page.parsed, "月份未确认时仍要看发票表是否已经有行")
 
     def test_playwright_clicks_invoices_trigger_and_visible_dropdown_menu(self):
         """月份切换必须用真实点击打开 Invoices trigger，再点击可见 dropdown menu 项。"""

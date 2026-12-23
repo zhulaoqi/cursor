@@ -31,6 +31,9 @@ def test_parse_refunded_with_amount_in_status():
     status, refund_amt = parse_refund_amount_from_status("Refund $1.96")
     assert status == "refunded"
     assert refund_amt == Decimal("1.96")
+    status, refund_amt = parse_refund_amount_from_status("Refunded ($2.44)")
+    assert status == "refunded"
+    assert refund_amt == Decimal("2.44")
 
 
 def test_net_spend_april_2026_screenshot_sample():
@@ -69,6 +72,53 @@ def test_net_spend_april_2026_screenshot_sample():
     assert s.amount_total_usd == Decimal("85.28")
     assert s.refund_total_usd == Decimal("12.07")
     assert s.net_spend_usd == Decimal("73.21")
+
+
+def test_rows_from_v2_invoice_table():
+    """v2 发票表：All dates，金额是 $200.00，退款是 Refunded ($2.44)，View 没有 Stripe 直链。"""
+    items = [
+        {
+            "url": "",
+            "date": "Nov 24, 2026",
+            "description": "Invoice",
+            "status": "Paid",
+            "amountText": "$200.00",
+            "rowIndex": 0,
+        },
+        {
+            "url": "",
+            "date": "Oct 24, 2026",
+            "description": "Invoice",
+            "status": "Paid",
+            "amountText": "$200.00",
+            "rowIndex": 1,
+        },
+        {
+            "url": "",
+            "date": "Feb 27, 2026",
+            "description": "Invoice",
+            "status": "Refunded ($2.44)",
+            "amountText": "$20.00",
+            "rowIndex": 2,
+        },
+    ]
+    rows = rows_from_billing_page_items(
+        items, email="a@x.com", feishu_email="", selected_month="2026-11",
+    )
+    assert len(rows) == 1
+    assert rows[0].status == "paid"
+    assert rows[0].list_amount_usd == Decimal("200.00")
+    refunds = rows_from_billing_page_items(
+        items, email="a@x.com", feishu_email="", selected_month="2026-02",
+    )
+    assert len(refunds) == 1
+    assert refunds[0].status == "refunded"
+    assert refunds[0].list_amount_usd == Decimal("20.00")
+    assert refunds[0].refund_in_status_usd == Decimal("2.44")
+    summary = summarize_account_ledger(
+        refunds, email="a@x.com", feishu_email="", billing_month="2026-02",
+    )
+    assert summary.net_spend_usd == Decimal("17.56")
 
 
 def test_rows_from_billing_page_items_filters_month():
