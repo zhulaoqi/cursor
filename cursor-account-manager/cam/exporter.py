@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from .config import SETTINGS
+from .dashboard_hop import follow_cursor_dashboard_hop
 from .logger import get
 from .models import Account, AccountSnapshot
 from .token_manager import TokenManager, get_default_manager
@@ -2161,7 +2162,23 @@ async def _fetch_billing_list_in_ctx(
     retry_backoff = max(0, SETTINGS.billing_ledger_retry_backoff_sec)
     inconclusive_reasons: list[str] = []
 
-    for billing_url in _BILLING_URLS:
+    hop = "pending"
+    try:
+        hop = await follow_cursor_dashboard_hop(page, to="/dashboard/billing")
+        log.info(f"{_log_prefix(account_label)}看板跳转结果: {hop} url={getattr(page, 'url', '')}")
+    except Exception as e:
+        inconclusive_reasons.append(f"看板跳转失败: {e}")
+        log.warning(f"{_log_prefix(account_label)}看板跳转失败: {e}")
+
+    billing_urls = list(_BILLING_URLS)
+    if hop == "cursor":
+        billing_urls = [url for url in billing_urls if not _is_grok_billing_url(url)]
+    elif hop == "grok":
+        billing_urls = [_GROK_BILLING_URL] + [
+            url for url in billing_urls if not _is_grok_billing_url(url)
+        ]
+
+    for billing_url in billing_urls:
         for attempt in range(1, retry_times + 1):
             try:
                 goto_err: Optional[BaseException] = None
@@ -2173,20 +2190,6 @@ async def _fetch_billing_list_in_ctx(
                     )
                 except Exception as e:
                     goto_err = e
-                if _is_grok_billing_url(billing_url) and not await _billing_page_auth_ok(page):
-                    try:
-                        await page.goto(
-                            "https://cursor.com/",
-                            wait_until="domcontentloaded",
-                            timeout=20000,
-                        )
-                        await page.goto(
-                            billing_url,
-                            wait_until="domcontentloaded",
-                            timeout=20000,
-                        )
-                    except Exception as e:
-                        goto_err = e
                 decision, nav_items = await _read_nav_billing_decision(page)
                 if decision == "no_billing":
                     labels = [
@@ -2536,6 +2539,7 @@ async def _billing_page_get_stripe_items(cookie_val: str, invoice_month: str = "
         await ctx.add_cookies(_session_cookies(cookie_val))
         page = await ctx.new_page()
         try:
+            await follow_cursor_dashboard_hop(page, to="/dashboard/billing")
             # 尝试几个可能的账单页 URL，每个 URL 只尝试一次
             for billing_url in _BILLING_URLS:
                 try:

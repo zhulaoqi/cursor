@@ -85,6 +85,10 @@ def materialize_spending_info_from_error(error_message: str) -> Optional[Spendin
             on_demand_historical=False,
         )
 
+    # 新账号会先落到 Grok / x.ai；这种失败不能再伪装成旧 Spending 页成功。
+    if "grok.com" in low or "accounts.x.ai" in low or "grok.com/dashboard/billing" in low:
+        return None
+
     # 页面已打开（HTTP 200 + spending URL）但未命中 Monthly Limit，按“未知”落库，不计失败。
     has_spending_path = "/dashboard/spending" in low
     has_status_200 = "status=200" in low

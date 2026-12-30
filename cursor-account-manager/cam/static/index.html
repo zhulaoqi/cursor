@@ -6371,13 +6371,13 @@ function app() {
       const extra = err ? ` 消费页错误：${err}` : '';
       const od = this.onDemandLabel(a);
       let hint = '';
-      if (od === '是') hint = ' 当前：Monthly Limit 为 Fixed/Unlimited（或旧版 Enabled/On），按需月限额未关。';
-      else if (od === '曾开通') hint = ' 当前已关，但 On-Demand Spending 行仍有正金额，表示曾产生按需消费。';
-      else if (od === '否') hint = ' 当前关且无历史按需金额（或未解析到）。';
+      if (od === '是') hint = ' 当前：旧套餐 Monthly Limit 为 Fixed/Unlimited（或旧版 Enabled/On）；新套餐额外用量未关，或积分余额大于 0。';
+      else if (od === '曾开通') hint = ' 当前已关，但旧页 On-Demand Spending 或新页本月额外用量仍有正金额。';
+      else if (od === '否') hint = ' 当前关且无历史按需/额外用量金额（或未解析到）。';
       return this.onDemandTooltip() + hint + extra;
     },
     onDemandTooltip() {
-      return '列含义：「是」= 当前按需未关（Monthly Limit 为 Fixed / Unlimited，或旧版 Enabled/On）；「曾开通」= 当前为 Disabled 但 On-Demand Spending 行仍有美元金额；「否」= Disabled 且无该金额。其它浏览器或进程正在执行全库/行内消费页 Web 解析时，表头与行内刷新会暂时锁定（刷新页面后会自动探测）。同页会顺带更新套餐档位与金额。服务端另有每日静默全库（与手动刷新不共用长时间文件锁，见「账单调度」）。';
+      return '列含义：「是」= 旧套餐按需未关，或新套餐额外用量未关/仍有积分；「曾开通」= 当前已关但曾产生按需或额外用量；「否」= 当前关且无该金额。旧账号仍按 Monthly Limit / Allow additional usage 解析。其它浏览器或进程正在执行全库/行内消费页 Web 解析时，表头与行内刷新会暂时锁定（刷新页面后会自动探测）。同页会顺带更新套餐档位与金额。服务端另有每日静默全库（与手动刷新不共用长时间文件锁，见「账单调度」）。';
     },
     async refreshAccountSpending(email) {
       const e = (email || '').trim();

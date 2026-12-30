@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 from .api_client import _split_session_token
 from .config import CURSOR_WEB_BASE, SETTINGS
+from .dashboard_hop import follow_cursor_dashboard_hop
 from .logger import get
 from .models import Account
 
@@ -431,19 +432,114 @@ def _extract_allow_additional_usage(normalized: str) -> Optional[bool]:
     return state.group(1).lower() in ("on", "enabled")
 
 
+def _parse_money_amount(raw: str) -> Optional[Decimal]:
+    try:
+        amt = Decimal(str(raw or "").replace(",", "").strip())
+    except (InvalidOperation, ValueError):
+        return None
+    if not amt.is_finite():
+        return None
+    return amt
+
+
+def _cents_to_positive_amount(value: object) -> Optional[Decimal]:
+    if value is None or value == "":
+        return None
+    try:
+        cents = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    if not cents.is_finite() or cents <= 0:
+        return None
+    return (cents / Decimal(100)).quantize(Decimal("0.01"))
+
+
+def _extract_x_subscription_money(normalized: str, pattern: str) -> Optional[Decimal]:
+    match = re.search(pattern, normalized, re.I)
+    if not match:
+        return None
+    return _parse_money_amount(match.group(1))
+
+
+def _has_legacy_on_demand_signals(normalized: str) -> bool:
+    return bool(re.search(
+        r"allow additional usage|允许额外用量|允许额外使用|"
+        r"on[\s\-–—]*demand\s+spending|按需(?:支出|消费)|"
+        r"on-demand spending is currently|"
+        r"monthly\s+limit\s+set a fixed amount",
+        normalized,
+        re.I,
+    ))
+
+
+def _parse_x_subscription_additional_usage(normalized: str) -> OnDemandPanelParse:
+    """新账单页：有积分余额视为当前可额外用量；本月已花且余额为 0 视为曾产生额外用量。"""
+    used = _extract_x_subscription_money(
+        normalized, r"\$\s*(\d[\d,]*(?:\.\d+)?)\s+used this month"
+    )
+    credit = _extract_x_subscription_money(
+        normalized, r"credit balance\s+\$\s*(\d[\d,]*(?:\.\d+)?)"
+    )
+    spend = used if used is not None and used > 0 else None
+    if credit is not None and credit > 0:
+        return OnDemandPanelParse(True, False, spend)
+    if spend is not None:
+        return OnDemandPanelParse(False, True, spend)
+    return OnDemandPanelParse(None, False, spend)
+
+
+def apply_grok_monthly_usage(
+    parsed: OnDemandPanelParse,
+    monthly_usage: object,
+) -> OnDemandPanelParse:
+    """用新看板 monthlyUsage 覆盖额外用量开关；不改旧页已解析结果由调用方保证。"""
+    if not isinstance(monthly_usage, dict):
+        return parsed
+    spend = parsed.spend_amount
+    used = _cents_to_positive_amount(monthly_usage.get("usedCents"))
+    credits_used = _cents_to_positive_amount(monthly_usage.get("creditsUsedCents"))
+    if spend is None:
+        spend = used or credits_used
+    off = monthly_usage.get("additionalUsageOff")
+    if off is False:
+        return OnDemandPanelParse(True, False, spend)
+    if off is True:
+        historical = spend is not None and spend > 0
+        return OnDemandPanelParse(False, historical, spend)
+    limit = monthly_usage.get("limitCents")
+    if limit is not None and limit != "":
+        try:
+            limit_cents = Decimal(str(limit))
+        except (InvalidOperation, ValueError):
+            limit_cents = None
+        if limit_cents is not None and limit_cents.is_finite():
+            if limit_cents <= 0:
+                historical = spend is not None and spend > 0
+                return OnDemandPanelParse(False, historical, spend)
+            return OnDemandPanelParse(True, False, spend)
+    return OnDemandPanelParse(parsed.currently_enabled, parsed.had_historical_spend, spend)
+
+
 def parse_on_demand_panel_from_text(text: str) -> OnDemandPanelParse:
-    """解析 On-Demand Usage：当前开关以 Monthly Limit 下拉为准，其次文案；曾开通=当前关且行内金额>0。"""
+    """解析 On-Demand Usage：旧页以 Monthly Limit 为准；新页只在旧信号缺失时读积分/本月额外用量。"""
     normalized = re.sub(r"\s+", " ", str(text or "")).strip()
     spend = extract_on_demand_spending_amount_from_text(normalized)
     additional = _extract_allow_additional_usage(normalized)
     if additional is not None:
         current = additional
-    else:
+    elif not (
+        _looks_like_x_subscription_billing(normalized)
+        and not _has_legacy_on_demand_signals(normalized)
+    ):
         ml = _extract_on_demand_from_monthly_limit_block(normalized)
         if ml is not None:
             current = ml
         else:
             current = _extract_on_demand_sentence_enabled(normalized)
+    else:
+        current = None
+    if current is None and _looks_like_x_subscription_billing(normalized) and not _has_legacy_on_demand_signals(normalized):
+        return _parse_x_subscription_additional_usage(normalized)
     historical = current is False and spend is not None and spend > 0
     return OnDemandPanelParse(
         currently_enabled=current,
@@ -707,6 +803,10 @@ def _spending_info_from_full_text(
     if od.currently_enabled is None:
         if plan_snapshot is not None and plan_snapshot.status == "not_enabled":
             parse_error = "当前账号未开通付费套餐（Free），消费页无 Monthly Limit 开关"
+        elif _looks_like_x_subscription_billing(full_text):
+            parse_error = "未解析到额外用量开关状态"
+            if od.spend_amount is not None:
+                parse_error += f"（used this month=${od.spend_amount}）"
         else:
             parse_error = "未解析到 Monthly Limit 开关状态"
             if od.spend_amount is not None:
@@ -770,6 +870,69 @@ def _with_additional_usage(
     )
 
 
+_GROK_MONTHLY_USAGE_JS = """
+async () => {
+  try {
+    const resp = await fetch('/dashboard/api/dashboard/v2/usage-status?scope=user', {
+      credentials: 'include',
+    });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    return data && data.monthlyUsage ? data.monthlyUsage : null;
+  } catch (e) {
+    return null;
+  }
+}
+"""
+
+
+async def _read_grok_monthly_usage(page) -> Optional[dict]:
+    try:
+        url = (page.url or "").lower()
+    except Exception:
+        url = ""
+    if "grok.com/dashboard" not in url:
+        return None
+    try:
+        value = await page.evaluate(_GROK_MONTHLY_USAGE_JS)
+    except Exception:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _with_grok_monthly_usage(
+    info: SpendingPanelInfo,
+    monthly_usage: object,
+) -> SpendingPanelInfo:
+    if not isinstance(monthly_usage, dict):
+        return info
+    parsed = apply_grok_monthly_usage(
+        OnDemandPanelParse(
+            info.on_demand_enabled,
+            bool(info.on_demand_historical),
+            None,
+        ),
+        monthly_usage,
+    )
+    error = info.error
+    if parsed.currently_enabled is not None:
+        error = ""
+    return SpendingPanelInfo(
+        plan_name=info.plan_name,
+        on_demand_enabled=parsed.currently_enabled,
+        error=error,
+        plan_snapshot=info.plan_snapshot,
+        on_demand_historical=parsed.had_historical_spend,
+    )
+
+
+async def _enrich_spending_info(page, info: SpendingPanelInfo, full_text: str) -> SpendingPanelInfo:
+    info = _with_additional_usage(info, await _read_additional_usage_enabled(page))
+    if _looks_like_x_subscription_billing(full_text) or "grok.com/dashboard" in str(getattr(page, "url", "") or "").lower():
+        info = _with_grok_monthly_usage(info, await _read_grok_monthly_usage(page))
+    return info
+
+
 async def _poll_spending_full_text(page) -> str:
     await _scroll_spending_page(page)
     await page.wait_for_timeout(_SPENDING_INIT_SETTLE_MS)
@@ -786,27 +949,35 @@ async def _poll_spending_full_text(page) -> str:
 async def _fetch_spending_panel_on_page(page, *, silent: bool) -> SpendingPanelInfo:
     """在当前 page 上依次尝试各 Spending URL，成功即返回。"""
     diagnostics: list[dict[str, object]] = []
+    hop = await follow_cursor_dashboard_hop(page, to="/dashboard/billing")
+    log.info(f"看板跳转结果: {hop} url={getattr(page, 'url', '')}")
+    if hop == "grok":
+        current = ""
+        try:
+            current = (page.url or "").lower()
+        except Exception:
+            current = ""
+        if "grok.com/dashboard/billing" not in current:
+            await page.goto(
+                "https://grok.com/dashboard/billing",
+                wait_until="domcontentloaded",
+                timeout=45000,
+            )
     for url in _plan_page_urls():
         try:
-            response = await page.goto(url, wait_until="domcontentloaded", timeout=45000)
-            if "grok.com/dashboard/billing" in url:
-                landed = ""
-                try:
-                    landed = (page.url or "").lower()
-                except Exception:
-                    landed = ""
-                if "sign-in" in landed or "login" in landed:
-                    try:
-                        await page.goto(
-                            "https://cursor.com/",
-                            wait_until="domcontentloaded",
-                            timeout=30000,
-                        )
-                        response = await page.goto(
-                            url, wait_until="domcontentloaded", timeout=45000
-                        )
-                    except Exception:
-                        pass
+            response = None
+            current = ""
+            try:
+                current = (page.url or "").lower()
+            except Exception:
+                current = ""
+            already_on_target = (
+                hop == "grok"
+                and "grok.com/dashboard/billing" in url
+                and "grok.com/dashboard/billing" in current
+            )
+            if not already_on_target:
+                response = await page.goto(url, wait_until="domcontentloaded", timeout=45000)
             status = response.status if response is not None else "unknown"
             try:
                 await page.wait_for_load_state(
@@ -824,9 +995,7 @@ async def _fetch_spending_panel_on_page(page, *, silent: bool) -> SpendingPanelI
                 full_text, silent=silent, log_url=page.url, log_status=status
             )
             if info is not None:
-                info = _with_additional_usage(
-                    info, await _read_additional_usage_enabled(page)
-                )
+                info = await _enrich_spending_info(page, info, full_text)
             if info is not None:
                 return info
             if _looks_like_spending_shell_only(full_text):
@@ -837,7 +1006,7 @@ async def _fetch_spending_panel_on_page(page, *, silent: bool) -> SpendingPanelI
                     retry_text, silent=silent, log_url=page.url, log_status=status
                 )
                 if info is not None:
-                    return info
+                    return await _enrich_spending_info(page, info, retry_text)
                 full_text = retry_text
             snippet = _compact_text(full_text, limit=300)
             diagnostics.append({
@@ -891,14 +1060,17 @@ def _format_plan_diagnostics(items: list[dict[str, object]]) -> str:
 async def _fetch_plan_info_with_cookie(cookie_val: str) -> PlanInfo:
     from patchright.async_api import async_playwright
 
+    from .browser_login import chromium_launch_kwargs
+
     diagnostics: list[dict[str, object]] = []
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=True)
+        browser = await pw.chromium.launch(**chromium_launch_kwargs())
         try:
             ctx = await browser.new_context()
             try:
                 await ctx.add_cookies(_session_cookies(cookie_val))
                 page = await ctx.new_page()
+                await follow_cursor_dashboard_hop(page, to="/dashboard/billing")
                 for url in _plan_page_urls():
                     try:
                         response = await page.goto(url, wait_until="domcontentloaded", timeout=45000)
@@ -1003,13 +1175,17 @@ async def _scrape_spending_panels_batch_async(
                 )
                 return SpendingPanelBatchItem(email=email, info=info)
             except Exception as e:
+                err = f"{type(e).__name__}: {e}"
+                log.warning(f"[消费页批量] {email} 失败: {err}")
                 return SpendingPanelBatchItem(
                     email=email,
-                    error=f"{type(e).__name__}: {e}",
+                    error=err,
                 )
 
+    from .browser_login import chromium_launch_kwargs
+
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=True)
+        browser = await pw.chromium.launch(**chromium_launch_kwargs())
         try:
             tasks = [asyncio.create_task(_one(acc, browser, idx)) for idx, acc in enumerate(accounts)]
             gathered: list[SpendingPanelBatchItem | BaseException] = []
@@ -1075,8 +1251,10 @@ def fetch_spending_panels_batch(
 async def _fetch_spending_panel_with_cookie(cookie_val: str, *, silent: bool = False) -> SpendingPanelInfo:
     from patchright.async_api import async_playwright
 
+    from .browser_login import chromium_launch_kwargs
+
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=True)
+        browser = await pw.chromium.launch(**chromium_launch_kwargs())
         try:
             return await _fetch_spending_panel_reuse_browser(browser, cookie_val, silent=silent)
         finally:

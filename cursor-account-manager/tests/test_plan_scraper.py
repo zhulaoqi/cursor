@@ -266,6 +266,62 @@ class PlanScraperTests(unittest.TestCase):
         text = "Heading On-demand spending extra words currently disabled footer"
         self.assertIs(plan_scraper.extract_on_demand_enabled_from_text(text), False)
 
+    def test_legacy_monthly_limit_is_not_overridden_by_new_credit_text(self):
+        text = (
+            "On-Demand Spending On-demand spending is currently disabled $0 "
+            "Monthly Limit Set a fixed amount or make it unlimited. Disabled Save "
+            "Credit balance $12.00"
+        )
+        od = plan_scraper.parse_on_demand_panel_from_text(text)
+        self.assertIs(od.currently_enabled, False)
+        self.assertFalse(od.had_historical_spend)
+
+    def test_x_subscription_credit_balance_means_additional_usage_on(self):
+        text = (
+            "Usage & Billing Premium Renews Jan 25, 2027 Weekly included usage "
+            "Additional usage $0.00 used this month Credit balance $8.50"
+        )
+        od = plan_scraper.parse_on_demand_panel_from_text(text)
+        self.assertIs(od.currently_enabled, True)
+        self.assertFalse(od.had_historical_spend)
+
+    def test_x_subscription_used_this_month_without_credit_is_historical(self):
+        text = (
+            "Usage & Billing Premium Renews Jan 25, 2027 Weekly included usage "
+            "Additional usage $3.20 used this month Credit balance $0.00"
+        )
+        od = plan_scraper.parse_on_demand_panel_from_text(text)
+        self.assertIs(od.currently_enabled, False)
+        self.assertTrue(od.had_historical_spend)
+        self.assertEqual(od.spend_amount, Decimal("3.20"))
+
+    def test_x_subscription_zero_credit_and_usage_stays_unknown_without_switch(self):
+        text = (
+            "Usage & Billing Premium Renews Jan 25, 2027 Weekly included usage "
+            "Additional usage Auto top-up Buy credits $0.00 used this month "
+            "Set monthly limit Credit balance $0.00"
+        )
+        od = plan_scraper.parse_on_demand_panel_from_text(text)
+        self.assertIsNone(od.currently_enabled)
+        self.assertFalse(od.had_historical_spend)
+
+    def test_apply_additional_usage_off_false_means_enabled(self):
+        od = plan_scraper.apply_grok_monthly_usage(
+            plan_scraper.OnDemandPanelParse(None, False, None),
+            {"additionalUsageOff": False, "usedCents": 0, "limitCents": None},
+        )
+        self.assertIs(od.currently_enabled, True)
+        self.assertFalse(od.had_historical_spend)
+
+    def test_apply_additional_usage_off_true_with_spend_is_historical(self):
+        od = plan_scraper.apply_grok_monthly_usage(
+            plan_scraper.OnDemandPanelParse(None, False, None),
+            {"additionalUsageOff": True, "usedCents": 320, "creditsUsedCents": 320},
+        )
+        self.assertIs(od.currently_enabled, False)
+        self.assertTrue(od.had_historical_spend)
+        self.assertEqual(od.spend_amount, Decimal("3.20"))
+
 
 if __name__ == "__main__":
     unittest.main()
