@@ -15,6 +15,7 @@ from .exporter import (
     _billing_month_key,
     _fetch_billing_list_in_ctx,
     _normalize_status_text,
+    _session_cookies,
 )
 from .logger import get
 from .models import Account
@@ -327,14 +328,7 @@ async def _scrape_account_billing_list(
     assert isinstance(browser, Browser)
     ctx = await browser.new_context()
     try:
-        await ctx.add_cookies([{
-            "name": "WorkosCursorSessionToken",
-            "value": cookie_val,
-            "domain": "cursor.com",
-            "path": "/",
-            "httpOnly": True,
-            "secure": True,
-        }])
+        await ctx.add_cookies(_session_cookies(cookie_val))
         page = await ctx.new_page()
         try:
             return await _fetch_billing_list_in_ctx(

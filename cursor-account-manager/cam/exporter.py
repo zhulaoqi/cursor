@@ -7,6 +7,7 @@ import csv
 import io
 import json
 import re
+import zipfile
 from urllib.parse import urlsplit, urlunsplit
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -23,6 +24,21 @@ log = get("export")
 
 def _log_prefix(account_label: str = "") -> str:
     return f"[{account_label}] " if account_label else ""
+
+
+def _session_cookies(cookie_val: str) -> list[dict[str, object]]:
+    """旧页在 cursor.com，新套餐账单在 grok.com，两边都带上同一会话。"""
+    base = {
+        "name": "WorkosCursorSessionToken",
+        "value": cookie_val,
+        "path": "/",
+        "httpOnly": True,
+        "secure": True,
+    }
+    return [
+        {**base, "domain": "cursor.com"},
+        {**base, "domain": "grok.com"},
+    ]
 
 
 def _parse_usage_csv(csv_text: str) -> tuple[list[str], list[list[str]]]:
@@ -930,7 +946,7 @@ _BILLING_LIST_JS = """
   if (!card) {
     card = [...document.querySelectorAll('table')].find(table => {
       const head = norm(table.innerText || '').slice(0, 400);
-      return /date/i.test(head) && /amount/i.test(head) && /view/i.test(head);
+      return /date/i.test(head) && /amount/i.test(head) && (/view/i.test(head) || /reference/i.test(head) || /type/i.test(head));
     }) || null;
   }
   if (!card) return out;
@@ -1105,8 +1121,10 @@ _BILLING_MONTH_TRIGGER_SELECTOR = 'button[aria-expanded][aria-controls],button[a
 _BILLING_MONTH_OPTION_SELECTOR = '[role="option"],[role="menuitem"],[data-radix-collection-item],button'
 
 _V2_BILLING_URL = "https://cursor.com/v2/billing?status=paid,unpaid,refunded"
+_GROK_BILLING_URL = "https://grok.com/dashboard/billing"
 _BILLING_URLS = [
-    _V2_BILLING_URL,                          # Usage & Billing → Billing 标签，账期和发票在这里
+    _GROK_BILLING_URL,                        # 新套餐 Usage & Billing，发票在这里
+    _V2_BILLING_URL,                          # 旧套餐 Usage & Billing → Billing 标签
     "https://cursor.com/v2/usage",            # 用量页，再点 Billing 标签
     "https://cursor.com/dashboard/billing",   # 旧深链，登录后仍可能直达
 ]
@@ -1373,7 +1391,16 @@ _BILLING_TAB_SELECTORS = (
 
 def _on_billing_url(url: str) -> bool:
     current = (url or "").lower()
-    return "/v2/billing" in current or "/dashboard/billing" in current or "tab=billing" in current
+    return (
+        "grok.com/dashboard/billing" in current
+        or "/v2/billing" in current
+        or "/dashboard/billing" in current
+        or "tab=billing" in current
+    )
+
+
+def _is_grok_billing_url(url: str) -> bool:
+    return "grok.com/dashboard/billing" in (url or "").lower()
 
 
 _EXACT_BILLING_TAB_RE = re.compile(r"^\s*(Billing|账单)\s*$", re.I)
@@ -2029,6 +2056,52 @@ async def _resolve_invoice_view_urls(page, items: list[dict]) -> list[dict]:
     return resolved
 
 
+async def _save_downloaded_invoice(download, save_path: Path) -> bool:
+    """保存发票下载。新页面给的是 zip，里面才是 PDF。"""
+    tmp = save_path.with_suffix(save_path.suffix + ".download")
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    await download.save_as(str(tmp))
+    try:
+        data = tmp.read_bytes()
+        if data[:4] == b"%PDF":
+            save_path.write_bytes(data)
+            return True
+        if data[:2] == b"PK":
+            with zipfile.ZipFile(tmp) as zf:
+                pdf_names = [name for name in zf.namelist() if name.lower().endswith(".pdf")]
+                if not pdf_names:
+                    return False
+                save_path.write_bytes(zf.read(pdf_names[0]))
+            return save_path.exists() and save_path.read_bytes()[:4] == b"%PDF"
+        return False
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+async def _download_grok_invoice_pdf(page, row_index: int, save_path: Path) -> bool:
+    """新账单页没有 View。点该行 Actions → Download invoice，保存 PDF。"""
+    row = page.locator("table tbody tr").nth(row_index)
+    actions = row.locator(
+        'button[aria-label^="Actions for invoice"], button[data-slot="table-row-actions"]'
+    )
+    if await actions.count() == 0:
+        return False
+    try:
+        await actions.first.click(force=True, timeout=3000)
+        item = page.get_by_role("menuitem", name=re.compile(r"download invoice", re.I))
+        if await item.count() == 0:
+            item = page.get_by_text(re.compile(r"^\s*Download invoice\s*$", re.I))
+        if await item.count() == 0:
+            return False
+        async with page.expect_download(timeout=20000) as download_info:
+            await item.first.click(timeout=3000)
+        return await _save_downloaded_invoice(await download_info.value, save_path)
+    except Exception as exc:
+        log.info(f"Grok 发票下载失败 row={row_index}: {exc}")
+        return False
+
+
 async def _open_invoice_view_url(page, row_index: int) -> str:
     row = page.locator("table tbody tr").nth(row_index)
     view = row.get_by_role("link", name=re.compile(r"^\s*View\s*$", re.I))
@@ -2100,6 +2173,20 @@ async def _fetch_billing_list_in_ctx(
                     )
                 except Exception as e:
                     goto_err = e
+                if _is_grok_billing_url(billing_url) and not await _billing_page_auth_ok(page):
+                    try:
+                        await page.goto(
+                            "https://cursor.com/",
+                            wait_until="domcontentloaded",
+                            timeout=20000,
+                        )
+                        await page.goto(
+                            billing_url,
+                            wait_until="domcontentloaded",
+                            timeout=20000,
+                        )
+                    except Exception as e:
+                        goto_err = e
                 decision, nav_items = await _read_nav_billing_decision(page)
                 if decision == "no_billing":
                     labels = [
@@ -2292,21 +2379,82 @@ async def _download_account_all_pdfs(
         try:
             ctx = await active_browser.new_context(accept_downloads=True)
             try:
-                await ctx.add_cookies([{
-                    "name": "WorkosCursorSessionToken",
-                    "value": cookie_val,
-                    "domain": "cursor.com",
-                    "path": "/",
-                    "httpOnly": True,
-                    "secure": True,
-                }])
+                await ctx.add_cookies(_session_cookies(cookie_val))
 
                 # ── Step 1: 抓账单状态 ──────────────────────────────
                 status_page = await ctx.new_page()
+                grok_rows: list[dict] = []
+                items: list[tuple[str, str, str]] = []
+                was_grok = False
                 try:
-                    items = await _fetch_billing_items_in_ctx(status_page, invoice_month=invoice_month or month_tag)
+                    raw_rows = await _fetch_billing_list_in_ctx(
+                        status_page, invoice_month=invoice_month or month_tag
+                    )
+                    current_url = ""
+                    try:
+                        current_url = status_page.url or ""
+                    except Exception:
+                        current_url = ""
+                    was_grok = _is_grok_billing_url(current_url)
+                    if was_grok:
+                        grok_rows = [
+                            row for row in raw_rows
+                            if _normalize_status_text(str(row.get("status", ""))) in _PAID_BILLING_STATUSES
+                        ]
+                    else:
+                        resolved = await _resolve_invoice_view_urls(status_page, raw_rows)
+                        items = [
+                            (
+                                r["url"],
+                                _normalize_status_text(str(r.get("status", ""))),
+                                str(r.get("date", "")),
+                            )
+                            for r in resolved
+                            if _normalize_status_text(str(r.get("status", "")))
+                        ]
                 finally:
-                    await status_page.close()
+                    if not grok_rows:
+                        await status_page.close()
+
+                if was_grok and not grok_rows:
+                    log.warning(
+                        f"[{email}] Grok 账单页未找到 {month_tag} 的已支付发票行，跳过"
+                    )
+                    return {}
+
+                if grok_rows:
+                    log.info(
+                        f"[{email}] Grok 账单页抓取成功: {month_tag} 已支付 {len(grok_rows)} 条"
+                    )
+                    try:
+                        for idx, row in enumerate(grok_rows, start=1):
+                            status_tag = _safe_filename(
+                                _normalize_status_text(str(row.get("status", "")))
+                            )
+                            if not status_tag:
+                                continue
+                            base_name = _safe_filename(f"{email_tag}-{month_tag}-{status_tag}.pdf")
+                            save_path = _unique_pdf_path(out_dir, base_name)
+                            row_index = row.get("rowIndex")
+                            if not isinstance(row_index, int):
+                                log.warning(f"[{email}] Grok 账单 {idx} 缺少行号，跳过")
+                                continue
+                            ok = False
+                            for _attempt in range(1, 4):
+                                ok = await _download_grok_invoice_pdf(
+                                    status_page, row_index, save_path
+                                )
+                                if ok:
+                                    break
+                                await asyncio.sleep(2)
+                            if ok:
+                                pdf_files[str(idx)] = save_path.name
+                                log.info(f"[{email}] Grok 账单 PDF 下载成功: {save_path.name}")
+                            else:
+                                log.warning(f"[{email}] Grok 账单 {idx} 下载失败，跳过")
+                    finally:
+                        await status_page.close()
+                    return pdf_files
 
                 paid_items = _filter_paid_billing_items(
                     items,
@@ -2385,14 +2533,7 @@ async def _billing_page_get_stripe_items(cookie_val: str, invoice_month: str = "
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         ctx = await browser.new_context()
-        await ctx.add_cookies([{
-            "name": "WorkosCursorSessionToken",
-            "value": cookie_val,
-            "domain": "cursor.com",
-            "path": "/",
-            "httpOnly": True,
-            "secure": True,
-        }])
+        await ctx.add_cookies(_session_cookies(cookie_val))
         page = await ctx.new_page()
         try:
             # 尝试几个可能的账单页 URL，每个 URL 只尝试一次

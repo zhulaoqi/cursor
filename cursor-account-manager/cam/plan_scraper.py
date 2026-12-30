@@ -20,6 +20,20 @@ if TYPE_CHECKING:
 
 log = get("plan")
 
+
+def _session_cookies(cookie_val: str) -> list[dict[str, object]]:
+    base = {
+        "name": "WorkosCursorSessionToken",
+        "value": cookie_val,
+        "path": "/",
+        "httpOnly": True,
+        "secure": True,
+    }
+    return [
+        {**base, "domain": "cursor.com"},
+        {**base, "domain": "grok.com"},
+    ]
+
 _PLAN_BROWSER_SEM = threading.Semaphore(max(1, SETTINGS.invoice_active_context_limit))
 
 # 消费页解析：部分账号进入 spending 后主内容渲染慢于侧边导航，等待窗口不能过短。
@@ -123,6 +137,9 @@ _CURRENT_PLAN_TEXT_JS = """
   const body = norm(document.body?.innerText || '');
   const idx = body.toLowerCase().search(/current\\s+plan|当前\\s*套餐|当前\\s*计划/i);
   if (idx >= 0) return body.slice(Math.max(0, idx - 120), idx + 500);
+  if (/usage\\s*&\\s*billing|weekly included usage|(?:free|plus|premium|super|ultra)\\s*(?:[·•|\\-]\\s*)?renews/i.test(body)) {
+    return body.slice(0, 2000);
+  }
   if (hasNoPaidPlan(body)) return body.slice(0, 1200);
   return '';
 }
@@ -130,7 +147,20 @@ _CURRENT_PLAN_TEXT_JS = """
 
 
 _PLAN_NAME_RE = re.compile(
-    r"\b(Ultra|Pro\+|Pro\s*Plus|Pro|Teams|Team|Business|Enterprise|Hobby|Free)\b",
+    r"\b(Ultra|Premium|Super|Plus|Pro\+|Pro\s*Plus|Pro|Teams|Team|Business|Enterprise|Hobby|Free)\b",
+    re.I,
+)
+
+_X_SUBSCRIPTION_PLAN_AMOUNTS = {
+    "Free": Decimal("0"),
+    "Plus": Decimal("8"),
+    "Premium": Decimal("30"),
+    "Super": Decimal("100"),
+    "Ultra": Decimal("200"),
+}
+
+_X_SUBSCRIPTION_PLAN_RE = re.compile(
+    r"\b(Free|Plus|Premium|Super|Ultra)\s*(?:[·•|\-]\s*)?Renews\b",
     re.I,
 )
 
@@ -144,6 +174,9 @@ def _canonical_plan_name(raw: str) -> str:
         return "Team"
     known = {
         "ultra": "Ultra",
+        "premium": "Premium",
+        "super": "Super",
+        "plus": "Plus",
         "pro": "Pro",
         "team": "Team",
         "business": "Business",
@@ -152,6 +185,17 @@ def _canonical_plan_name(raw: str) -> str:
         "free": "Free",
     }
     return known.get(key, compact)
+
+
+def _looks_like_x_subscription_billing(text: str) -> bool:
+    """新套餐账单页：Usage & Billing + 周用量，套餐名是 Free/Plus/Premium/Super/Ultra。"""
+    normalized = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not normalized:
+        return False
+    low = normalized.lower()
+    has_page = "usage & billing" in low or "weekly included usage" in low
+    has_plan = bool(_X_SUBSCRIPTION_PLAN_RE.search(normalized))
+    return has_page and (has_plan or "additional usage" in low or "buy credits" in low)
 
 
 def _money_in_text(text: str) -> Optional[Decimal]:
@@ -176,6 +220,12 @@ def extract_current_plan_amount_from_text(text: str) -> Optional[Decimal]:
     """只从 Current Plan 附近提取金额，避免把额度/用量数字误当套餐金额。"""
     normalized = re.sub(r"\s+", " ", str(text or "")).strip()
     if not normalized:
+        return None
+    if _looks_like_x_subscription_billing(normalized):
+        name = extract_plan_name_from_spending_text(normalized)
+        amount = _X_SUBSCRIPTION_PLAN_AMOUNTS.get(name)
+        if amount is not None and amount > 0:
+            return amount
         return None
     your_plan = re.search(r"your\s+current\s+plan", normalized, re.I)
     if your_plan:
@@ -217,6 +267,13 @@ def extract_current_plan_amount_from_text(text: str) -> Optional[Decimal]:
 
 def extract_current_plan_info_from_text(text: str) -> PlanInfo:
     normalized = re.sub(r"\s+", " ", str(text or "")).strip()
+    if _looks_like_x_subscription_billing(normalized):
+        name = extract_plan_name_from_spending_text(normalized)
+        if name == "Free":
+            return PlanInfo(status="not_enabled", amount=None, error="Free")
+        amount = _X_SUBSCRIPTION_PLAN_AMOUNTS.get(name)
+        if name and amount is not None and amount > 0:
+            return PlanInfo(status="active", amount=amount, error="")
     amount = extract_current_plan_amount_from_text(normalized)
     if amount is not None:
         return PlanInfo(status="active", amount=amount, error="")
@@ -270,6 +327,10 @@ def extract_plan_name_from_spending_text(text: str) -> str:
     normalized = re.sub(r"\s+", " ", str(text or "")).strip()
     if not normalized:
         return ""
+    if _looks_like_x_subscription_billing(normalized):
+        named = _X_SUBSCRIPTION_PLAN_RE.search(normalized)
+        if named:
+            return _canonical_plan_name(named.group(1))
     your_plan = re.search(r"your\s+current\s+plan", normalized, re.I)
     if your_plan:
         before = normalized[max(0, your_plan.start() - 220): your_plan.start()]
@@ -559,8 +620,12 @@ def _plan_page_urls() -> list[str]:
     base = CURSOR_WEB_BASE.rstrip("/")
     seen: set[str] = set()
     out: list[str] = []
-    for path in ("/v2/billing", "/cn/dashboard/spending", "/en/dashboard/spending"):
-        u = f"{base}{path}"
+    for u in (
+        "https://grok.com/dashboard/billing",
+        f"{base}/v2/billing",
+        f"{base}/cn/dashboard/spending",
+        f"{base}/en/dashboard/spending",
+    ):
         if u not in seen:
             seen.add(u)
             out.append(u)
@@ -585,7 +650,9 @@ def _looks_like_spending_shell_only(full_text: str) -> bool:
     )
     has_core = bool(re.search(
         r"current\s+plan|your\s+current\s+plan|allow additional usage|"
-        r"\b(?:ultra|pro\+|pro|teams)\b\s+\$\s*\d|on[\s\-–—]*demand\s+spending|monthly\s+limit|"
+        r"usage\s*&\s*billing|weekly\s+included\s+usage|"
+        r"\b(?:ultra|premium|super|plus|pro\+|pro|teams)\b\s+(?:\$\s*\d|(?:[·•|\-]\s*)?renews)|"
+        r"on[\s\-–—]*demand\s+spending|monthly\s+limit|"
         r"当前\s*套餐|按需(?:支出|消费)|每月(?:额度)?限额",
         normalized,
         re.I,
@@ -606,7 +673,12 @@ def _spending_info_from_full_text(
 ) -> Optional[SpendingPanelInfo]:
     """从消费页聚合文本解析；无有效字段时返回 None。"""
     low_head = full_text[:1200].lower()
-    if re.search(r"sign\s+in|log\s+in|登录", low_head, re.I) and "current plan" not in low_head:
+    if (
+        re.search(r"sign\s+in|log\s+in|登录", low_head, re.I)
+        and "current plan" not in low_head
+        and "usage & billing" not in low_head
+        and "weekly included usage" not in low_head
+    ):
         raise RuntimeError("消费页疑似未登录（未看到 Current Plan），请检查账号登录态")
     plan_snapshot = plan_snapshot_from_spending_full_text(full_text)
     plan_name = extract_plan_name_from_spending_text(full_text)
@@ -717,6 +789,24 @@ async def _fetch_spending_panel_on_page(page, *, silent: bool) -> SpendingPanelI
     for url in _plan_page_urls():
         try:
             response = await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            if "grok.com/dashboard/billing" in url:
+                landed = ""
+                try:
+                    landed = (page.url or "").lower()
+                except Exception:
+                    landed = ""
+                if "sign-in" in landed or "login" in landed:
+                    try:
+                        await page.goto(
+                            "https://cursor.com/",
+                            wait_until="domcontentloaded",
+                            timeout=30000,
+                        )
+                        response = await page.goto(
+                            url, wait_until="domcontentloaded", timeout=45000
+                        )
+                    except Exception:
+                        pass
             status = response.status if response is not None else "unknown"
             try:
                 await page.wait_for_load_state(
@@ -725,7 +815,9 @@ async def _fetch_spending_panel_on_page(page, *, silent: bool) -> SpendingPanelI
             except Exception:
                 pass
             full_text = await _poll_spending_full_text(page)
-            revealed = await _reveal_adjust_plan_text(page)
+            revealed = ""
+            if "grok.com/dashboard/billing" not in (page.url or "").lower():
+                revealed = await _reveal_adjust_plan_text(page)
             if revealed:
                 full_text = f"{full_text}\n{revealed}"
             info = _spending_info_from_full_text(
@@ -772,14 +864,7 @@ async def _fetch_spending_panel_reuse_browser(browser, cookie_val: str, *, silen
     """在同一 Chromium 实例上新开 context，避免每账号 launch 浏览器。"""
     ctx = await browser.new_context()
     try:
-        await ctx.add_cookies([{
-            "name": "WorkosCursorSessionToken",
-            "value": cookie_val,
-            "domain": "cursor.com",
-            "path": "/",
-            "httpOnly": True,
-            "secure": True,
-        }])
+        await ctx.add_cookies(_session_cookies(cookie_val))
         page = await ctx.new_page()
         return await _fetch_spending_panel_on_page(page, silent=silent)
     finally:
@@ -812,14 +897,7 @@ async def _fetch_plan_info_with_cookie(cookie_val: str) -> PlanInfo:
         try:
             ctx = await browser.new_context()
             try:
-                await ctx.add_cookies([{
-                    "name": "WorkosCursorSessionToken",
-                    "value": cookie_val,
-                    "domain": "cursor.com",
-                    "path": "/",
-                    "httpOnly": True,
-                    "secure": True,
-                }])
+                await ctx.add_cookies(_session_cookies(cookie_val))
                 page = await ctx.new_page()
                 for url in _plan_page_urls():
                     try:
@@ -829,7 +907,9 @@ async def _fetch_plan_info_with_cookie(cookie_val: str) -> PlanInfo:
                             await page.wait_for_load_state("networkidle", timeout=12000)
                         except Exception:
                             pass
-                        revealed = await _reveal_adjust_plan_text(page)
+                        revealed = ""
+                        if "grok.com/dashboard/billing" not in (page.url or "").lower():
+                            revealed = await _reveal_adjust_plan_text(page)
                         for _ in range(12):
                             text = str(await page.evaluate(_CURRENT_PLAN_TEXT_JS) or "")
                             if revealed:

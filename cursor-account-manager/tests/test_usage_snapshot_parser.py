@@ -73,6 +73,9 @@ class UsageSnapshotParserTests(unittest.TestCase):
         cases = {
             "Pro": "pro",
             "Pro+": "pro_plus",
+            "Plus": "plus",
+            "Premium": "premium",
+            "Super": "super",
             "Free": "free",
             "自定义套餐": "unknown",
         }

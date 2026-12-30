@@ -31,6 +31,12 @@ def normalize_plan_tier(raw: object) -> tuple[str, str]:
         return "pro", text
     if normalized in {"pro+", "proplus"}:
         return "pro_plus", text
+    if normalized in {"plus"}:
+        return "plus", text
+    if normalized in {"premium"}:
+        return "premium", text
+    if normalized in {"super"}:
+        return "super", text
     if normalized in {"ultra"}:
         return "ultra", text
     if normalized in {"free", "hobby", "none", "notenabled"}:

@@ -14,15 +14,70 @@ from cam import plan_scraper
 
 
 class PlanScraperTests(unittest.TestCase):
+    def test_current_plan_text_js_reads_x_subscription_overview(self):
+        self.assertIn("usage", plan_scraper._CURRENT_PLAN_TEXT_JS.lower())
+        self.assertIn("weekly included usage", plan_scraper._CURRENT_PLAN_TEXT_JS.lower())
+        self.assertIn("premium", plan_scraper._CURRENT_PLAN_TEXT_JS.lower())
+
     def test_plan_page_urls_include_spending_page_first(self):
         self.assertEqual(
             plan_scraper._plan_page_urls(),
             [
+                "https://grok.com/dashboard/billing",
                 "https://cursor.com/v2/billing",
                 "https://cursor.com/cn/dashboard/spending",
                 "https://cursor.com/en/dashboard/spending",
             ],
         )
+
+    def test_x_subscription_overview_reads_premium_and_list_price(self):
+        text = (
+            "Usage & Billing Your plan, payment details and invoices. "
+            "Overview Billing Overview "
+            "Premium Renews Jan 25, 2027 Upgrade "
+            "22% used Resets Dec 30, 2026 (UTC) "
+            "Grok Build 22% Weekly included usage "
+            "Additional usage $0.00 used this month "
+            "Credit balance $0.00"
+        )
+        self.assertTrue(plan_scraper._looks_like_x_subscription_billing(text))
+        self.assertEqual(plan_scraper.extract_plan_name_from_spending_text(text), "Premium")
+        info = plan_scraper.extract_current_plan_info_from_text(text)
+        self.assertEqual(info.status, "active")
+        self.assertEqual(info.amount, Decimal("30"))
+        panel = plan_scraper._spending_info_from_full_text(text, silent=True)
+        self.assertIsNotNone(panel)
+        assert panel is not None
+        self.assertEqual(panel.plan_name, "Premium")
+        self.assertIsNotNone(panel.plan_snapshot)
+        assert panel.plan_snapshot is not None
+        self.assertEqual(panel.plan_snapshot.status, "active")
+        self.assertEqual(panel.plan_snapshot.amount, Decimal("30"))
+
+    def test_x_subscription_plus_and_super_list_prices(self):
+        plus = "Usage & Billing Plus · Renews Feb 1, 2027 Weekly included usage"
+        super_plan = "Usage & Billing Super · Renews Feb 1, 2027 Weekly included usage"
+        self.assertEqual(plan_scraper.extract_plan_name_from_spending_text(plus), "Plus")
+        self.assertEqual(
+            plan_scraper.extract_current_plan_info_from_text(plus).amount,
+            Decimal("8"),
+        )
+        self.assertEqual(plan_scraper.extract_plan_name_from_spending_text(super_plan), "Super")
+        self.assertEqual(
+            plan_scraper.extract_current_plan_info_from_text(super_plan).amount,
+            Decimal("100"),
+        )
+
+    def test_x_subscription_free_is_not_enabled(self):
+        text = "Usage & Billing Free · Renews Jan 25, 2027 Weekly included usage"
+        self.assertEqual(plan_scraper.extract_plan_name_from_spending_text(text), "Free")
+        info = plan_scraper.extract_current_plan_info_from_text(text)
+        self.assertEqual(info.status, "not_enabled")
+
+    def test_legacy_ultra_overview_is_not_treated_as_x_subscription(self):
+        text = "Ultra $200/mo Renews Dec 24, 2026 4% of Grok Models"
+        self.assertFalse(plan_scraper._looks_like_x_subscription_billing(text))
+        self.assertEqual(plan_scraper.extract_plan_name_from_spending_text(text), "Ultra")
 
     def test_adjust_plan_dialog_reads_current_plan_before_label(self):
         text = (

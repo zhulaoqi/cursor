@@ -1,4 +1,5 @@
 import unittest
+from pathlib import Path
 
 import inspect
 
@@ -184,10 +185,12 @@ class InvoicePaidFilterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("ready", _BILLING_MONTH_REFRESH_STATE_JS)
 
     def test_billing_pages_dashboard_tried_first_for_speed(self):
-        self.assertTrue(_BILLING_URLS[0].startswith("https://cursor.com/v2/billing"))
-        self.assertIn("status=paid,unpaid,refunded", _BILLING_URLS[0])
+        self.assertEqual(_BILLING_URLS[0], "https://grok.com/dashboard/billing")
+        self.assertTrue(_BILLING_URLS[1].startswith("https://cursor.com/v2/billing"))
+        self.assertIn("status=paid,unpaid,refunded", _BILLING_URLS[1])
         self.assertIn("https://cursor.com/v2/usage", _BILLING_URLS)
         self.assertIn("https://cursor.com/dashboard/billing", _BILLING_URLS)
+        self.assertIn("reference", _BILLING_LIST_JS.lower())
         self.assertNotIn("https://cursor.com/settings/billing", _BILLING_URLS)
         self.assertNotIn("https://cursor.com/cn/dashboard/billing", _BILLING_URLS)
 
@@ -363,6 +366,24 @@ class InvoicePaidFilterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("active_limit_cfg", fn_src)
         self.assertNotIn("ThreadPoolExecutor", fn_src)
         self.assertNotIn("pool.submit", fn_src)
+
+    def test_save_downloaded_invoice_extracts_pdf_from_zip(self):
+        import asyncio
+        import tempfile
+        import zipfile
+        from cam.exporter import _save_downloaded_invoice
+
+        class FakeDownload:
+            async def save_as(self, path: str) -> None:
+                with zipfile.ZipFile(path, "w") as zf:
+                    zf.writestr("manifest.csv", "Date,File\n")
+                    zf.writestr("cursor-invoice.pdf", b"%PDF-1.7 test")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            save_path = Path(tmp) / "paid.pdf"
+            ok = asyncio.run(_save_downloaded_invoice(FakeDownload(), save_path))
+            self.assertTrue(ok)
+            self.assertEqual(save_path.read_bytes()[:4], b"%PDF")
 
     def test_download_account_all_pdfs_supports_external_browser_reuse(self):
         """下载函数必须支持复用外部 browser，避免每账号重复 launch。"""
